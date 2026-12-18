@@ -231,7 +231,13 @@ async def http_lifespan(app: FastAPI):
         asyncio.create_task(_dashboard_selftest_loop(), name="gateway-api-selftest"),
     ]
     # A warm slot mounts this listener before sign-in. apply_claim must start owner services too.
-    if not is_pool_unclaimed():
+    # Frank: a gateway.standalone profile never lists them. The listing enters the DEFAULT profile's
+    # scope, which flips this process to multi-profile hosting for good; MCP lookups then use a
+    # profile-scoped key the standalone connection was not registered under, and every MCP tool
+    # silently disappears from the model's tool list a few seconds after boot.
+    from hermes_cli.profiles import profile_is_standalone
+    from hermes_constants import get_hermes_home
+    if not is_pool_unclaimed() and not profile_is_standalone(get_hermes_home()):
         machines.start_discovery("cloud-list-at-boot")
     try:
         async with AsyncExitStack() as surface:
