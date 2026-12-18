@@ -177,6 +177,12 @@ RUN set -eu; \
 # updated.
 COPY --chmod=0755 docker/tini-shim.sh /usr/bin/tini
 
+# Frank: v1 trusts the OS certificate store instead of certifi, and Debian's store still carries the
+# emSign roots certifi 2026.10.23 removed after the eMudhra intermediate key compromise.
+RUN sed -i -E 's|^(mozilla/emSign_(ECC_Root_CA_-_C3\|Root_CA_-_C1)\.crt)$|!\1|' /etc/ca-certificates.conf && \
+    update-ca-certificates --fresh > /dev/null && \
+    ! grep -q "$(sed -n 2p /usr/share/ca-certificates/mozilla/emSign_ECC_Root_CA_-_C3.crt)" /etc/ssl/certs/ca-certificates.crt
+
 # Non-root user for runtime; UID can be overridden via HERMES_UID at runtime.
 # stage2-hook.sh reads the build UID from /etc/hermes/build-uid: a restarted
 # container keeps its remapped /etc/passwd, which no longer shows it.
@@ -457,6 +463,7 @@ RUN mkdir -p /etc/cont-init.d && \
         > /etc/cont-init.d/01-hermes-setup && \
     chmod +x /etc/cont-init.d/01-hermes-setup
 COPY --chmod=0755 docker/cont-init.d/015-supervise-perms /etc/cont-init.d/015-supervise-perms
+COPY --chmod=0755 docker/cont-init.d/016-frank-profile-policy /etc/cont-init.d/016-frank-profile-policy
 COPY --chmod=0755 docker/cont-init.d/02-reconcile-profiles /etc/cont-init.d/02-reconcile-profiles
 
 # ---------- Runtime ----------
@@ -479,6 +486,9 @@ ENV HERMES_WEB_DIST=/opt/hermes/hermes_cli/web_dist
 ENV HERMES_TUI_DIR=/opt/hermes/ui-tui
 ENV HERMES_HOME=/opt/data
 ENV HERMES_WRITE_SAFE_ROOT=/opt/data
+# Frank: never fetch plugins or backend SDKs at runtime. Without this, v1 downloads its plugin
+# catalog and installs default plugins into every profile on first boot.
+ENV HERMES_DISABLE_LAZY_INSTALLS=1
 # Opt-in backend SDKs install on first use into PM dependency generations under
 # /opt/data/installs (the sealed /opt/hermes/.venv is never written); stage2
 # re-resolves them against each new image. security.allow_lazy_installs: false
