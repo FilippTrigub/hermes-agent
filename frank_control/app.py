@@ -53,6 +53,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_policy
+
 logger = logging.getLogger("frank_control")
 
 app = FastAPI(title="frank-control")
@@ -113,39 +115,13 @@ ADMIN_TOOLS = [
 ]
 VOLUNTEER_TOOLS = ["get_my_lists", "get_list_voters", "submit_result"]
 
-# The Hermes-side toolset allowlist, which is a different thing from the MCP
-# allowlists above and guards a much larger hole.
-#
-# Hermes resolves a profile's tools per *platform*. frank_control drives the
-# `api_server` platform (the OpenAI-compatible gateway that /frank/chat proxies
-# to), and when a profile's config.yaml has no `platform_toolsets` key at all,
-# hermes_cli/tools_config.py falls through to that platform's default toolset --
-# `hermes-api-server`, which grants `terminal`, `execute_code`, `write_file`,
-# `patch`, `delegate_task`, `cronjob` and full browser automation.
-#
-# Every campaign's profile directory lives on one shared VM, and each profile's
-# .env holds that campaign's MCP API key plus the Azure model key. So the
-# fall-through gave every campaign's assistant -- including the VOLUNTEER role,
-# the least-trusted user in the product -- a shell capable of reading every other
-# campaign's credentials. Hermes's own approval engine does not close this on
-# this path: register_gateway_notify is wired only in _handle_runs
-# (gateway/platforms/api_server.py), not in the _run_agent path that serves
-# /v1/chat/completions, so a gated call has nobody to prompt and soft-denies
-# into the model's context instead.
-#
-# These three are local-state only: no shell, no filesystem, no network egress,
-# no code execution. MCP servers are resolved separately from toolsets (see
-# include_default_mcp_servers in tools_config.py), so naming an explicit list
-# here does not disturb ADMIN_TOOLS/VOLUNTEER_TOOLS above -- verified live
-# before this went in.
-FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search"]
-
+# FRANK_PLATFORM_TOOLSETS, the Hermes-side toolset allowlist, lives in profile_policy.py.
 # Toolset groups that must never resolve for a frank profile. Named here rather
 # than left implicit so the test has something to assert against, and so that a
 # future edit widening FRANK_PLATFORM_TOOLSETS fails loudly.
 FRANK_FORBIDDEN_TOOLSETS = frozenset({
     "terminal", "code_execution", "file", "browser",
-    "delegation", "cronjob", "skills", "web", "vision", "image_gen",
+    "delegation", "cronjob", "skills", "web", "vision", "image_gen", "connections",
 })
 
 
@@ -279,6 +255,7 @@ def _refresh_profile(profile_dir: Path, role: str, campaign_slug: str) -> None:
         save_config(cfg)
     finally:
         reset_hermes_home_override(token)
+    apply_profile_policy(profile_dir)
 
 
 def _write_mcp_and_model(
@@ -313,17 +290,25 @@ def _write_mcp_and_model(
         provider = os.environ.get("FRANK_MODEL_PROVIDER", "").strip()
         model = os.environ.get("FRANK_MODEL_NAME", "").strip()
         if provider and model:
-            from hermes_cli.web_server import (
-                _apply_main_model_assignment,
-                _normalize_main_model_assignment,
+            from hermes_cli.model_assignment import (
+                apply_main_model_assignment,
+                normalize_main_model_assignment,
             )
+            from hermes_cli.model_switch import ModelSwitchResult
 
             base_url = os.environ.get("FRANK_MODEL_BASE_URL", "")
             api_key = os.environ.get("FRANK_MODEL_API_KEY", "")
-            norm_provider, norm_model = _normalize_main_model_assignment(provider, model)
-            cfg["model"] = _apply_main_model_assignment(
-                cfg.get("model", {}), norm_provider, norm_model,
-                base_url=base_url, api_key=api_key,
+            norm_provider, norm_model = normalize_main_model_assignment(provider, model)
+            # Built by hand rather than through validated_main_model_selection: that probes the
+            # provider's catalog over the network, and provisioning must not depend on the model
+            # endpoint answering. The container's FRANK_MODEL_* values are the operator's word.
+            cfg["model"] = apply_main_model_assignment(
+                cfg.get("model", {}),
+                ModelSwitchResult(
+                    success=True, target_provider=norm_provider, new_model=norm_model,
+                    base_url=base_url.strip(),
+                ),
+                api_key=api_key,
             )
 
             # azure-foundry's own runtime credential resolver
@@ -342,6 +327,12 @@ def _write_mcp_and_model(
 
 
 def _start_gateway(profile_name: str) -> None:
+    # create_profile announces the new profile to the host gateway before its config.yaml says
+    # `gateway.standalone`, so the host may have adopted it; `gateway start` refuses a profile the
+    # host still lists. This rescan makes the host re-read the config and let go of it.
+    from hermes_cli.gateway_multiplex_served import notify_multiplexer_profiles_changed
+
+    notify_multiplexer_profiles_changed(profile_name)
     cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "start"]
     subprocess.run(
         cmd,
@@ -393,6 +384,7 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
             clone_from=None,
             clone_config=False,
             no_skills=True,
+            seed_model=False,  # the model comes from FRANK_MODEL_*, never from the root profile
             description=f"Frank campaign {slug} ({role})",
         )
         _write_soul(path, role, slug)
@@ -400,6 +392,7 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
         _write_mcp_and_model(
             path, mcp_url=body.mcp_url, mcp_api_key=body.mcp_api_key, tools_include=tools
         )
+        apply_profile_policy(path)
         port = _allocate_port()
         _write_env(path, {
             "API_SERVER_HOST": "127.0.0.1",

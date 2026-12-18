@@ -1,0 +1,21 @@
+#!/command/with-contenv /bin/sh
+# shellcheck shell=sh
+# Frank: bring every frank-* profile's config.yaml up to date before 02-reconcile-profiles reads
+# it. Without this, profiles created before v1.0.7 are adopted by the shared host gateway, nothing
+# listens on their ports and /frank/chat fails for them. See frank_control/profile_policy.py.
+
+# Runs as root: resolve commands from system directories only.
+PATH=/command:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+case "${HERMES_FRANK_CONTROL:-}" in
+    1|true|TRUE|True|yes|YES|Yes) ;;
+    *) exit 0 ;;
+esac
+
+export HOME=/opt/data
+cd /opt/hermes || exit 1
+
+# Skip the drop when already non-root.
+[ "$(/usr/bin/id -u)" = 0 ] || exec /opt/hermes/.venv/bin/python -m frank_control.profile_policy
+exec /command/s6-setuidgid hermes /opt/hermes/.venv/bin/python -m frank_control.profile_policy
