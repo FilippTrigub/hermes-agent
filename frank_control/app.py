@@ -38,6 +38,7 @@ duplicated in frank-ingest's own database.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -45,6 +46,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -342,6 +344,31 @@ def _start_gateway(profile_name: str) -> None:
     )
 
 
+# A v1 gateway takes 10 to 20 s to listen on the VM's two cores.
+_GATEWAY_LISTEN_TIMEOUT_S = 60.0
+
+
+async def _wait_until_listening(ports: list[int]) -> None:
+    """Return once every new gateway accepts connections, or after the timeout.
+
+    frank-ingest sends the first chat as soon as provisioning returns and gives up after six
+    attempts, 3 s apart, which a v1 gateway's start can outlast. This awaits, so other campaigns'
+    chats keep streaming. A timeout is not an error: the profiles exist and s6 keeps starting them.
+    """
+    deadline = time.monotonic() + _GATEWAY_LISTEN_TIMEOUT_S
+    for port in ports:
+        while True:
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.close()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning("gateway on port %d is not listening yet", port)
+                    return
+                await asyncio.sleep(0.25)
+
+
 # ---------------------------------------------------------------------------
 # POST /frank/provision
 # ---------------------------------------------------------------------------
@@ -402,6 +429,7 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
         _start_gateway(name)
         created[role] = {"name": name, "already_existed": False, "port": port}
 
+    await _wait_until_listening([p["port"] for p in created.values() if "port" in p])
     return {"ok": True, "campaign_id": body.campaign_id, "profiles": created}
 
 

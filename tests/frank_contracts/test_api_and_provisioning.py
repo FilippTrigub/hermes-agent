@@ -3,7 +3,7 @@ import json
 import time
 
 import pytest
-from harness import MCP_URL, MODEL, MODEL_KEY, MODEL_URL, SECRET, http
+from harness import MCP_URL, MODEL, MODEL_KEY, MODEL_URL, SECRET, http, wait_for
 
 ADMIN_TOOLS = {
     "get_voters_schema", "query_voters", "add_diary_entry", "add_contact", "get_contacts", "add_finance_record",
@@ -159,6 +159,18 @@ def test_provisioning_does_not_need_the_model_endpoint(fresh_stack):
     s.provision("camp-offline")
     assert s.config("frank-camp-offline-admin")["model"]["default"] == MODEL
     docker("start", s.stub)
+
+
+@pytest.mark.contract("PROV-7")
+def test_other_campaigns_can_chat_while_one_is_being_provisioned(stack):
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as pool:
+        pending = pool.submit(stack.provision, "camp-meanwhile")
+        wait_for(lambda: "frank-camp-meanwhile-volunteer" in stack.sh("ls /opt/data/profiles"), 60, "both profiles")
+        started = time.monotonic()
+        assert stack.chat("camp-a", "admin", "SAY:still here").text == "still here"
+        assert time.monotonic() - started < 10
+        assert pending.result()["ok"] is True
 
 
 @pytest.mark.contract("PORT-2")
