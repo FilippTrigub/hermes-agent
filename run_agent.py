@@ -602,6 +602,10 @@ class AIAgent:
                 model_config=self._session_init_model_config,
                 system_prompt=self._cached_system_prompt,
                 user_id=None,
+                # Frank: record who the API-server session belongs to, so session_search
+                # can keep each user to their own sessions (tools/frank_session_scope.py).
+                session_key=(getattr(self, "_gateway_session_key", None) or None)
+                if self.platform == "api_server" else None,
                 parent_session_id=self._parent_session_id,
                 cwd=_launch_cwd_for_session(source),
             )

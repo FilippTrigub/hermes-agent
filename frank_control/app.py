@@ -138,6 +138,9 @@ VOLUNTEER_TOOLS = ["get_my_lists", "get_list_voters", "submit_result"]
 # include_default_mcp_servers in tools_config.py), so naming an explicit list
 # here does not disturb ADMIN_TOOLS/VOLUNTEER_TOOLS above -- verified live
 # before this went in.
+#
+# session_search reads past sessions. In a frank profile it is limited to the signed-in
+# user's own sessions in this profile: tools/frank_session_scope.py.
 FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search"]
 
 # Toolset groups that must never resolve for a frank profile. Named here rather
