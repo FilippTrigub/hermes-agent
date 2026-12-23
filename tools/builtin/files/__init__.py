@@ -7,7 +7,8 @@ operations), ``models`` (result dataclasses and pagination normalizers), ``lint`
 and LSP diagnostics), ``search`` (ripgrep and shell search), ``native`` (direct local
 reads), ``binary`` (binary and opaque document extensions), ``escapes`` (escape-drift
 autocorrect), ``fuzzy`` (fuzzy match strategies), ``v4a`` (V4A patch parser and applier),
-and ``extract`` (document extraction).
+``extract`` (document extraction), and ``profile_confinement`` (Frank: read and search limited to
+a frank profile's own folder).
 
 Exports resolve lazily (PEP 562) so importing a library sibling never triggers tool
 registration in ``tool.py`` or backend imports in ``operations.py``.

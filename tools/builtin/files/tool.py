@@ -32,6 +32,7 @@ from tools.builtin.files.models import (
     normalize_read_pagination, normalize_search_pagination, settle_tail, tail_offset,
     tail_request, tail_start)
 from tools.builtin.files import state as file_state
+from tools.builtin.files import profile_confinement
 from hermes_platform.host import facts
 from agent.redact import _is_secret_file_arg, redact_sensitive_text
 from terminal_backends.backends import task_env_type
@@ -670,6 +671,60 @@ def _denied_or_directory_listing(resolved, task_id: str) -> str | None:
     return None
 
 
+_CONFINED_UNAVAILABLE = "File access is unavailable for this assistant."
+
+
+def _confined_root_on_host(task_id: str) -> str | None:
+    """Frank: the folder a frank profile is confined to, None for any other profile. Raises
+    ``ConfinementError`` when the confinement cannot hold: files not on this host, or a sandbox."""
+    from terminal_backends.hosted_scope import hosted_scope  # health: allow PLC0415 -- imported lazily like every hosted_scope use in this module
+    root = profile_confinement.confined_root()
+    if root is not None and (hosted_scope() is not None or not _file_ops_uses_host_paths(_get_file_ops(task_id))):
+        raise profile_confinement.ConfinementError(_CONFINED_UNAVAILABLE)
+    return root
+
+
+def _confine_read(path: str, task_id: str) -> tuple[str, str | None]:
+    """Frank: ``(path to read, None)``, or ``(path, the tool's answer)`` when the read is refused
+    or names a directory (listed here, without the entries the profile may not see). Outside a
+    frank profile the path passes through unchanged. Fails closed on any error."""
+    try:
+        root = _confined_root_on_host(task_id)
+        if root is None:
+            return path, None
+        real = profile_confinement.resolve(path, root)
+        if get_read_block_error(real):
+            return path, tool_error(f"Access denied: '{path}' cannot be read.")
+        if not os.path.isdir(real):
+            return real, None
+        cell = is_programmatic_read()
+        listing = directory_listing(real, structured=cell, max_chars=None if cell else _get_max_read_chars(),
+                                    keep=profile_confinement.listing_filter(root))
+        return real, json.dumps(listing, ensure_ascii=False)
+    except profile_confinement.ConfinementError as exc:
+        return path, tool_error(str(exc))
+    except Exception:
+        logger.warning("read_file refused: profile confinement could not be applied", exc_info=True)
+        return path, tool_error(_CONFINED_UNAVAILABLE)
+
+
+def _confined_search(path: str, task_id: str, req: "profile_confinement.SearchRequest") -> str | None:
+    """Frank: the ``search_files`` answer for a frank profile, None for any other profile."""
+    try:
+        root = _confined_root_on_host(task_id)
+        if root is None:
+            return None
+        result = profile_confinement.search(path, root, req)
+    except profile_confinement.ConfinementError as exc:
+        return tool_error(str(exc))
+    except Exception:
+        logger.warning("search_files refused: profile confinement could not be applied", exc_info=True)
+        return tool_error(_CONFINED_UNAVAILABLE)
+    for m in result.matches:
+        m.content = redact_sensitive_text(m.content, file_read=True, secret_file=_is_secret_file_arg(m.path))
+    return json.dumps(result.to_dict(densify=True), ensure_ascii=False)
+
+
 def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, task_id: str = "default") -> str:
     """Read a file with pagination and line numbers.
 
@@ -690,6 +745,10 @@ def read_file_tool(path: str, offset: int = 1, limit: int = DEFAULT_READ_LIMIT, 
         nt_err = get_nt_namespace_error(path, verb="Read")
         if nt_err:
             return tool_error(nt_err)
+        # Frank: a frank profile reads only inside its own folder (profile_confinement).
+        path, confined_answer = _confine_read(path, task_id)
+        if confined_answer is not None:
+            return confined_answer
         path = _hosted_tilde(path, task_id)  # a hosted read sends the path as given: ``~`` is the sandbox's home
 
         device_base, unanchored = _read_device_base(path, task_id)
@@ -1244,6 +1303,12 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         nt_err = get_nt_namespace_error(path, verb="Search")
         if nt_err:
             return tool_error(nt_err)
+        # Frank: a frank profile searches only inside its own folder (profile_confinement).
+        confined_answer = _confined_search(path, task_id, profile_confinement.SearchRequest(
+            pattern=pattern, target=target, file_glob=file_glob, limit=limit, offset=offset,
+            output_mode=output_mode, context=context, order=order))
+        if confined_answer is not None:
+            return confined_answer
         path = _hosted_tilde(path, task_id)
         try:
             resolved_search_path = str(_resolve_path_for_task(path, task_id))

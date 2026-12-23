@@ -11,7 +11,7 @@ import re
 import stat
 import time
 from dataclasses import dataclass, field
-from typing import Any, ClassVar, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, ClassVar, Dict, List, Optional, Sequence, Tuple
 
 
 @dataclass
@@ -537,12 +537,14 @@ def _dir_row(item: dict) -> str:
     return f"{size:>10}  {item['mtime']}  {display}"
 
 
-def directory_listing(path: str, *, structured: bool, max_chars: int | None = None) -> dict:
+def directory_listing(path: str, *, structured: bool, max_chars: int | None = None,
+                      keep: Callable[[str], bool] | None = None) -> dict:
     """``ls -la`` for one directory: dirs first, then by name, capped at ``DIR_LISTING_MAX_ENTRIES``
     and, when given, at ``max_chars`` in whole rows (the model's read budget).
-    ``structured`` (a cell's read) adds the same shown entries as a list of dicts."""
+    ``structured`` (a cell's read) adds the same shown entries as a list of dicts.
+    ``keep`` (Frank: profile confinement) drops every entry whose full path it rejects."""
     with os.scandir(path) as it:
-        items = [e for e in map(_dir_entry, it) if e is not None]
+        items = [e for e in map(_dir_entry, (d for d in it if keep is None or keep(d.path))) if e is not None]
     items.sort(key=lambda e: (e["type"] != "dir", e["name"]))
     shown = items[:DIR_LISTING_MAX_ENTRIES]
     dirs = sum(1 for e in items if e["type"] == "dir")

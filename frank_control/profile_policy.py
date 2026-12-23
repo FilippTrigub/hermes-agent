@@ -19,10 +19,11 @@ turn costs. They are written only where the key is absent, so an operator's edit
 """
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 from typing import Any
+
+from tools.builtin.files.profile_confinement import FRANK_PROFILE_RE
 
 STANDALONE_GATEWAYS = True
 
@@ -72,7 +73,9 @@ FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search"]
 # Upstream's own way to decline `connections`: the migration skips a profile that disables it.
 DISABLED_TOOLSETS = ["connections"]
 
-_FRANK_PROFILE_RE = re.compile(r"^frank-.+-(admin|volunteer)$")
+# One pattern for "a frank profile": the profiles this policy manages are exactly the ones whose file
+# tools are confined to their own folder.
+_FRANK_PROFILE_RE = FRANK_PROFILE_RE
 _ABSENT = object()
 
 
