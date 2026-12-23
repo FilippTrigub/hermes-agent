@@ -169,6 +169,30 @@ def test_session_search_finds_own_profile_history_only(stack):
     assert "barbecue" not in other
 
 
+@pytest.mark.contract("SESS-5", "ISO-3")
+def test_session_search_finds_only_the_signed_in_users_own_sessions(stack):
+    """All volunteers of a campaign share one profile; each must find only their own chats."""
+    words = {key: marker() for key in ("web:101", "web:102")}
+    for key, word in words.items():
+        stack.chat("camp-a", "volunteer", f"SAY:the canvass codeword is {word}", key)
+    owners = [r[0] for r in stack.sql("frank-camp-a-volunteer",
+                                      "select value from state_meta where key like 'frank.session.owner.v1.%'")]
+    assert {"web:101", "web:102"} <= set(owners), owners
+    for key, word in words.items():
+        other = next(w for k, w in words.items() if k != key)
+        for query in (word, other, "canvass codeword"):
+            reply = stack.chat("camp-a", "volunteer", f"TOOL:session_search {json.dumps({'query': query})}", key)
+            assert other not in reply.text.replace(query, ""), (key, query, reply.text[:400])
+        own = stack.chat("camp-a", "volunteer", f"TOOL:session_search {json.dumps({'query': word})}", key).text
+        assert "canvass codeword" in own and "sessions_searched" not in own, own[:400]
+        browse = stack.chat("camp-a", "volunteer", "TOOL:session_search {}", key).text
+        assert other not in browse
+    for profile in ("frank-camp-b-volunteer", "frank-camp-a-admin", "default"):
+        args = {"query": "codeword", "profile": profile}
+        reply = stack.chat("camp-a", "volunteer", f"TOOL:session_search {json.dumps(args)}", "web:101")
+        assert '"success": false' in reply.text and words["web:102"] not in reply.text, reply.text[:400]
+
+
 @pytest.mark.contract("SESS-4")
 def test_the_model_is_told_which_user_it_serves(stack):
     """Both SOUL.md files tell the assistant to attribute actions to the id in its session key."""

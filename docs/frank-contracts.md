@@ -73,6 +73,7 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | SESS-2 | What an assistant remembers is in the prompt of its later, new conversations. A running conversation keeps the prompt it started with. | `FRANK_PLATFORM_TOOLSETS` | `test_memory_persists_and_stays_in_its_profile` |
 | SESS-3 | `session_search` finds earlier conversations of the same profile. | `FRANK_PLATFORM_TOOLSETS` | `test_session_search_finds_own_profile_history_only` |
 | SESS-4 | The model knows the user id from the session key. Both prompts tell it to pass that id to tools. | `templates/*/SOUL.md` "Your Identity" | `test_the_model_is_told_which_user_it_serves` |
+| SESS-5 | In a frank profile `session_search` finds only the signed-in user's own sessions: those whose lineage root is owned by the request's `X-Hermes-Session-Key` (`web:<user id>`): its owner record, written when the API session was first bound, or a key an earlier release stamped on it. Another user's or an unkeyed session reads as missing; another profile (`profile=` or `<profile>/<id>`) is refused and never opened; without a valid bound key nothing is returned; the number of sessions searched is not reported. Ported from production (`3b6c817e669`). | `tools/frank_session_scope.py` | `test_session_search_finds_only_the_signed_in_users_own_sessions`; unit: `tests/tools/test_frank_session_scope.py` |
 
 ## Isolation and the tool boundary
 

@@ -29,6 +29,7 @@ from persistence.conversation.messages import MessageRecord, MessageStorageState
 from persistence.conversation.search import SearchHit, SearchSort
 from persistence.conversation.sessions import BOUNDARY_END_REASONS, PREVIEW_MAX_CHARS, RecentBrowseQuery, SessionRecord
 from tools.connectors.data_use import record_data_use
+from tools import frank_session_scope
 
 # Hidden from browsing/searching — integrations (HERMES_SESSION_SOURCE=tool), delegate
 # subagent runs, kanban workers are not the user's history.
@@ -1005,6 +1006,14 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
     from hermes_constants import get_hermes_home
     from storage_user_copy import format_session_db_unavailable
     from persistence_assembly import open_persistence_reader
+    # Frank: in a campaign profile, only the signed-in user's own sessions in this profile
+    # (tools/frank_session_scope.py). Another profile is refused before anything is opened.
+    frank_profile = frank_session_scope.frank_profile_name()
+    if frank_profile:
+        refused, session_id = frank_session_scope.scope_request(frank_profile, profile, session_id)
+        if refused:
+            return tool_error(refused, success=False)
+        profile = None
     # A raw `@session:<profile>/<id>` link as session_id: ids never contain "/", so
     # split on it and adopt the embedded profile only when none was passed.
     if isinstance(session_id, str) and "/" in session_id:
@@ -1038,6 +1047,14 @@ def session_search(query: str = "", role_filter: str | None = None, limit: int |
             persistence = _quiet(_open_own, None, "session store unavailable for session_search")
             if persistence is None:
                 return tool_error(format_session_db_unavailable(), success=False)
+        if frank_profile:
+            persistence = frank_session_scope.OwnerScopedPersistence(
+                persistence, frank_session_scope.bound_user_key())
+            current_session_id = current_session_id if persistence.owns(current_session_id) else None
+            return frank_session_scope.strip_counts(_dispatch(
+                query, role_filter, limit, persistence, current_session_id, session_id,
+                around_message_id, window, sort, profile, detail,
+                after=after, before=before, exclude_session_ids=exclude_session_ids))
         return _dispatch(query, role_filter, limit, persistence, current_session_id, session_id,
                          around_message_id, window, sort, profile, detail,
                          after=after, before=before, exclude_session_ids=exclude_session_ids)
