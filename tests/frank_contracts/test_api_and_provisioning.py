@@ -12,7 +12,7 @@ ADMIN_TOOLS = {
     "get_list_generation_job", "assign_list", "record_voter_result", "get_volunteers", "distribute_lists",
     "add_goal", "complete_goal", "who_am_i"}
 VOLUNTEER_TOOLS = {"get_my_lists", "get_list_voters", "submit_result"}
-TOOLSETS = ["memory", "todo", "session_search"]
+TOOLSETS = ["memory", "todo", "session_search", "file_read"]
 
 
 @pytest.mark.contract("API-1")

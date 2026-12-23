@@ -59,8 +59,8 @@ DEFAULTS: dict[str, Any] = {
 # /v1/chat/completions, so a gated call has nobody to prompt and soft-denies
 # into the model's context instead.
 #
-# These three are local-state only: no shell, no filesystem, no network egress,
-# no code execution. MCP servers are resolved separately from toolsets (see
+# memory, todo and session_search are local-state only: no shell, no filesystem, no network
+# egress, no code execution. MCP servers are resolved separately from toolsets (see
 # include_default_mcp_servers in tools_config.py), so naming an explicit list
 # here does not disturb ADMIN_TOOLS/VOLUNTEER_TOOLS in app.py -- verified live
 # before this went in.
@@ -68,7 +68,12 @@ DEFAULTS: dict[str, Any] = {
 # Enforced at every container start, not only written once: v1's own config
 # migration (44 -> 45) appends `connections`, remote connector execution and
 # account authorization, to every saved list, including this one.
-FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search"]
+#
+# ``file_read`` (read_file and search_files, nothing else from ``file``) was added for v1.0.7. Under a
+# frank profile both tools reach only that profile's own folder, minus its secrets, databases and
+# other users' data; the limit is in tools/builtin/files/profile_confinement.py and keys on the
+# profile name, so no setting can turn it off.
+FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search", "file_read"]
 
 # Upstream's own way to decline `connections`: the migration skips a profile that disables it.
 DISABLED_TOOLSETS = ["connections"]

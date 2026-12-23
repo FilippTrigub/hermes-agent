@@ -141,6 +141,10 @@ TOOLSETS = {
         "search (content + files)",
         ["read_file", "write_file", "patch", "search_files"],
     ),
+    # Frank: the read half of ``file``, for profiles that may read but never write. Not offered in
+    # ``hermes tools``; named only in a saved ``platform_toolsets`` list. Under a frank profile the
+    # two tools are confined to the profile folder (tools/builtin/files/profile_confinement.py).
+    "file_read": _ts("Read-only file tools: read and search (no write or patch)", ["read_file", "search_files"]),
     "tts": _ts("Text-to-speech: convert text to audio with Edge TTS (free), ElevenLabs, OpenAI, or xAI", ["text_to_speech"]),
     "todo": _ts("Task planning and tracking for multi-step work", ["todo_list"]),
     "memory": _ts("Persistent memory across sessions (personal notes + user profile)", ["memory"]),

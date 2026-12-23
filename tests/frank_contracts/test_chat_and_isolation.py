@@ -7,7 +7,8 @@ from harness import MODEL, MODEL_KEY, SECRET, SYSTEM, docker, prompt_text, tool_
 from test_api_and_provisioning import ADMIN_TOOLS, VOLUNTEER_TOOLS
 
 # The api_server capabilities FRANK_PLATFORM_TOOLSETS grants. v1 renamed the todo toolset's tool.
-LOCAL_TOOLS = {"memory", "session_search", "todo", "todo_list"}
+READ_TOOLS = {"read_file", "search_files"}
+LOCAL_TOOLS = {"memory", "session_search", "todo", "todo_list", *READ_TOOLS}
 MCP_PREFIX = "mcp__frank_ingest__"
 
 
@@ -178,7 +179,7 @@ def test_the_model_is_told_which_user_it_serves(stack):
 
 # -- isolation and the tool boundary ---------------------------------------------------------------
 
-@pytest.mark.contract("ISO-1", "SEC-1")
+@pytest.mark.contract("ISO-1", "SEC-1", "FILE-1")
 @pytest.mark.parametrize("role, campaign_tools", [("admin", ADMIN_TOOLS), ("volunteer", VOLUNTEER_TOOLS)])
 def test_the_model_is_offered_exactly_the_roles_tools(stack, role, campaign_tools):
     m = marker()
@@ -188,6 +189,7 @@ def test_the_model_is_offered_exactly_the_roles_tools(stack, role, campaign_tool
     local = {n for n in names if not n.startswith(MCP_PREFIX)}
     assert local <= LOCAL_TOOLS, local - LOCAL_TOOLS
     assert "memory" in local and "session_search" in local and local & {"todo", "todo_list"}
+    assert READ_TOOLS <= local
 
 
 @pytest.mark.contract("ISO-1")

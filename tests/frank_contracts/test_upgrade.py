@@ -4,6 +4,7 @@ import json
 
 import pytest
 from harness import SYSTEM, Stack, docker, image_from_env, prompt_text
+from test_api_and_provisioning import TOOLSETS
 
 pytestmark = pytest.mark.upgrade
 PROFILES = [(c, r) for c in ("camp-a", "camp-b") for r in ("admin", "volunteer")]
@@ -75,8 +76,10 @@ def test_settings_keys_prompts_and_transcripts_are_carried_over(upgraded):
     s, before = upgraded["s"], upgraded["before"]
     after = snapshot(s)
     for n, old in before.items():
-        for key in ("env", "soul", "model", "mcp", "toolsets", "memories"):
+        for key in ("env", "soul", "model", "mcp", "memories"):
             assert after[n][key] == old[key], (n, key)
+        # The one deliberate change: v1.0.7's allowlist, read-only file tools included, is enforced.
+        assert after[n]["toolsets"] == TOOLSETS, n
         assert set(old["sessions"]) <= set(after[n]["sessions"])
         assert [m for m in old["messages"] if m not in after[n]["messages"]] == []
         assert s.sql(n, "pragma integrity_check") == [["ok"]]
