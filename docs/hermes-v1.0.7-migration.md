@@ -261,7 +261,10 @@ SEC-1, SEC-2 and UPG-2 passed.
 | FILE-5 | pass |
 | FILE-6 | pass |
 
-Unit tests: `tests/frank_control` 131 passed (folder limit, every refused name, symlinks, search modes,
+After the switch to an allowlist, the full suite on the new image, again with v0.18.2 as the old image:
+131 passed, 2 failed (CHAT-7 and SESS-4 only).
+
+Unit tests: `tests/frank_control` 163 passed after the allowlist (131 before it) (folder limit, every refused name, symlinks, search modes,
 failing closed, the toolset). Upstream tests that touch toolsets or the file tools (742 files): 9672
 passed, 5 failed; the same 5 fail without this change or need `tmux`.
 
