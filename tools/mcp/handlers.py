@@ -508,7 +508,25 @@ async def _call_tool_answering_input(session, server_name: str, tool_name: str, 
         state = result.request_state
 
 
-async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None):
+# Frank: the MCP server told which signed-in user a tool call is for, and the request-metadata key it
+# reads. Both sides of that contract must match exactly.
+_SESSION_KEY_META_SERVER = "frank-ingest"
+_SESSION_KEY_META_KEY = "quincy/session-key"
+
+
+def _session_key_meta(server_name: str) -> Optional[dict]:
+    """Frank: ``{"quincy/session-key": "web:<user id>"}`` for frank-ingest, from the API caller's key
+    bound to this turn; None for every other server and when no key is bound. Call it on the agent's
+    thread: the MCP loop that sends the request does not see the turn's context variables."""
+    if server_name != _SESSION_KEY_META_SERVER:
+        return None
+    from gateway.session_context import bound_user_key  # health: allow PLC0415 -- tools must not import gateway at module load
+    key = bound_user_key()
+    return {_SESSION_KEY_META_KEY: key} if key else None
+
+
+async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None,
+                                        meta: Optional[dict] = None):
     """``session.call_tool`` that fails fast when the stdio child is/gets dead: pre-call (a dead
     child must not hold the slot for the full timeout) and mid-call (race against
     ``_watch_stdio_children``). Both raise :class:`_StdioChildExited` for the respawn path, which
@@ -523,6 +541,8 @@ async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str
     # A progress callback makes the SDK send ``_meta.progressToken``, the spec's opt-in for
     # ``notifications/progress``; without one the server must stay silent.
     extra = {"progress_callback": progress_callback} if progress_callback is not None else {}
+    if meta:  # Frank: request metadata; the SDK adds the progress token beside it
+        extra["meta"] = meta
     _call_coro = _call_tool_answering_input(server.session, server_name, tool_name, args, extra)
     _watch_children = getattr(server, "_watch_stdio_children", None)
     if not inspect.iscoroutinefunction(_watch_children):
@@ -755,6 +775,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 report(progress, total, message)
 
         turn_callbacks = capture_thread_callbacks()
+        call_meta = _session_key_meta(server_name)  # Frank: read here, on the agent's thread
 
         statuses: dict = {}
         reached_server = False
@@ -770,7 +791,8 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
                 reached_server = True
                 try:
                     result = await _call_tool_racing_stdio_death(
-                        server, server_name, tool_name, args, _on_progress if report is not None else None)
+                        server, server_name, tool_name, args, _on_progress if report is not None else None,
+                        meta=call_meta)
                 except Exception as exc:
                     if _never_reached_server(exc) or 401 in statuses.values():
                         reached_server = prev_reached

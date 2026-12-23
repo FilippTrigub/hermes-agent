@@ -185,6 +185,7 @@ class HttpFaultConfig:
     protocol_versions_seen: list[str] = field(default_factory=list)
     methods_seen: list[str] = field(default_factory=list)
     events_seen: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+    tool_call_metas: list[dict[str, Any] | None] = field(default_factory=list)  # params._meta per tools/call
 
     def bump(self, tool_name: str) -> int:
         self.call_counts[tool_name] = self.call_counts.get(tool_name, 0) + 1
@@ -295,6 +296,10 @@ class _FaultASGIWrapper:
 
         if rpc_method != "tools/call":
             return False
+        try:
+            self._state.tool_call_metas.append((json.loads(raw_body.decode("utf-8")).get("params") or {}).get("_meta"))
+        except Exception:
+            self._state.tool_call_metas.append(None)
 
         if self._state.fail_all_tool_calls_with_401:
             www_auth = 'Bearer error="invalid_token"'
