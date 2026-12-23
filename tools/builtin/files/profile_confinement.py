@@ -10,9 +10,13 @@ cross-profile guard (profiles are not isolated there by design), so this module 
   relative, resolved with ``realpath`` (``..`` and every symlink), and refused unless it lies
   inside ``realpath(get_hermes_home())``: never the Hermes root, a sibling profile or the rest of
   the machine. Literal and resolved forms are both checked.
-* **Not everything inside it.** Secrets and their copies, databases, runtime state and other
-  users' data are refused by name, case-insensitively, for reading, listing and search
-  (``REFUSED_NAMES``, ``REFUSED_DIRS``). Hermes's own read denylist still runs as well.
+* **Only the assistant's own material inside it.** An allowlist: ``SOUL.md`` and the folders
+  ``workspace/``, ``plans/``, ``skills/`` and ``memories/`` (``READABLE_FILES``, ``READABLE_DIRS``),
+  minus ``skills/.curator_backups/`` and ``skills/.hub/`` (``EXCLUDED_DIRS``). Everything else in
+  the profile folder (keys, databases, sessions, logs, caches, uploads, runtime state, whatever a
+  later Hermes version adds) is refused for reading, listing and search. Secret-shaped names stay
+  refused inside the readable folders too (``SECRET_NAMES``). Matching is case-insensitive.
+  Hermes's own read denylist still runs as well.
 * **Search never touches a refused file.** The candidate files are collected here, filtered, and
   only they are handed to ripgrep by name, so no match, count, "hidden file matches" hint or
   truncation flag can come from a refused file.
@@ -39,19 +43,16 @@ from tools.builtin.files.search import _bundled_rg
 
 FRANK_PROFILE_RE = re.compile(r"^frank-.+-(admin|volunteer)$")
 
-# Matched against every component of the path relative to the profile folder, lower-cased.
-REFUSED_NAMES = (
-    ".env*", "config.yaml*", "config.yml*", "profile.yaml*", "auth.*", "*.bak*",
-    "*.db", "*.db-wal", "*.db-shm", "*.db-journal", "*.db-*", "*.db.*", "*.sqlite*",
-    "gateway*", "channel_directory.json", "log_hash_salt",
-)
-# Matched against the start of the path relative to the profile folder, lower-cased.
-REFUSED_DIRS = (
-    "sessions", "logs", "pairing", "platforms", "cron", "home", "bin", "sandboxes", "backups",
-    "skills/.curator_backups",
-    # Found in a v1.0.7 profile: queued messages and live session state of other users, their
-    # uploaded images, audio and documents, and terminal environment snapshots (cache/scratch).
-    "pending_messages", "runtime", "state", "cache", "audio_cache", "image_cache",
+# Relative to the profile folder, lower-cased. All volunteers of a campaign share one profile, so
+# anything not named here may hold another user's chats, uploads or keys.
+READABLE_FILES = ("soul.md",)
+READABLE_DIRS = ("workspace", "plans", "skills", "memories")
+EXCLUDED_DIRS = ("skills/.curator_backups", "skills/.hub")
+# Refused in every component of the path, even inside a readable folder.
+SECRET_NAMES = (
+    ".env*", "config.yaml*", "config.yml*", "profile.yaml*", "auth.*", "*.bak*", "*.db*", "*.sqlite*",
+    "*.pem", "*.key", "id_rsa*", "id_ed25519*", "id_ecdsa*", "id_dsa*", "credentials*", "*token*.json",
+    ".ssh", "gateway*",
 )
 
 _MAX_FILES = 5000
@@ -84,10 +85,19 @@ def _relative(path: str, root: str) -> str | None:
     return "" if rel == "." else rel.replace(os.sep, "/").lower()
 
 
+def _under(rel: str, dirs: tuple[str, ...]) -> bool:
+    return any(rel == d or rel.startswith(d + "/") for d in dirs)
+
+
 def _refused_rel(rel: str) -> bool:
-    if any(rel == d or rel.startswith(d + "/") for d in REFUSED_DIRS):
+    """Whether a path inside the folder (relative, lower-cased; "" is the folder) is refused."""
+    if rel == "":
+        return False
+    if rel not in READABLE_FILES and not _under(rel, READABLE_DIRS):
         return True
-    return any(fnmatch.fnmatchcase(part, pat) for part in rel.split("/") if part for pat in REFUSED_NAMES)
+    if _under(rel, EXCLUDED_DIRS):
+        return True
+    return any(fnmatch.fnmatchcase(part, pat) for part in rel.split("/") if part for pat in SECRET_NAMES)
 
 
 def resolve(path: str, root: str) -> str:

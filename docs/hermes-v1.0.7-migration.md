@@ -39,7 +39,7 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 | Gateways | Every profile gets `gateway.standalone: true`, so each keeps its process, port and key. Upstream calls this temporary. `STANDALONE_GATEWAYS` in `frank_control/profile_policy.py` is the one switch. |
 | Existing profiles | `docker/cont-init.d/016-frank-profile-policy` applies `profile_policy.py` at every start, before gateways are chosen. Without it the host gateway adopts them and all their chats fail. |
 | Tool boundary | v1's config migration appends the `connections` toolset to the saved allowlist. The policy restores the exact list and declines that toolset. |
-| Read-only file tools | Both roles get `read_file` and `search_files` (new toolset `file_read` in `tools/toolsets.py`; `file` with `write_file` and `patch` stays forbidden). Under a frank profile both reach only that profile's own folder, minus secrets, databases and other users' data (`tools/builtin/files/profile_confinement.py`, contracts FILE-1 to FILE-6). The limit keys on the profile name and refuses when it cannot be applied. Search runs ripgrep only over files already allowed, so no match, count or hint comes from a refused file. Telemetry schema v4 lists the new toolset name (upstream's test requires every toolset there). |
+| Read-only file tools | Both roles get `read_file` and `search_files` (new toolset `file_read` in `tools/toolsets.py`; `file` with `write_file` and `patch` stays forbidden). Under a frank profile both reach only `SOUL.md`, `workspace/`, `plans/`, `skills/` and `memories/` in that profile's own folder, and no secret-shaped file there (`tools/builtin/files/profile_confinement.py`, contracts FILE-1 to FILE-6). The limit keys on the profile name and refuses when it cannot be applied. Search runs ripgrep only over files already allowed, so no match, count or hint comes from a refused file. Telemetry schema v4 lists the new toolset name (upstream's test requires every toolset there). |
 | Kept as in v0.18.2 | Campaign tools offered directly instead of behind a search tool; 90 model calls per turn at most; no minutes-long wait when the model is down; no extra model call to name a conversation. Operators can override these in a profile. |
 | Core patch | `hermes_cli/web_server_app.py`: a standalone gateway no longer lists Cloud machines at boot. In v1.0.7 that hid every campaign tool from the model a few seconds after start. Drop the patch once upstream fixes it. |
 | Trust store | certifi 2026.10.23 as before, and the same emSign roots disabled in Debian's store, which v1 uses. |
@@ -70,8 +70,10 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
    campaign." v1.0.7 sends an English provider message as the answer, with advice that means nothing
    in Frank ("send /retry", "hermes fallback add"). Contract CHAT-7 fails. Open decision.
 2. **Creating a campaign** takes about 17 s longer, see above.
-3. **Files.** Assistants can now read and search files in their own profile folder (`SOUL.md`,
-   `memories/`, `workspace/`, `plans/`, `skills/`), and nothing else. v0.18.2 had no file tools.
+3. **Files.** Assistants can now read and search `SOUL.md`, `memories/`, `workspace/`, `plans/` and
+   `skills/` in their own profile folder, and nothing else: an allowlist, so files a later Hermes
+   version adds stay closed. Secret-shaped names (`.env*`, `*.pem`, `id_rsa*`, `credentials*`,
+   `*token*.json`, ...) are refused inside those folders too. v0.18.2 had no file tools.
 4. **Core system prompt.** Upstream rewrote it, so tone and length of answers can shift. Tests with a
    stub model cannot show this.
 
@@ -263,10 +265,10 @@ Unit tests: `tests/frank_control` 131 passed (folder limit, every refused name, 
 failing closed, the toolset). Upstream tests that touch toolsets or the file tools (742 files): 9672
 passed, 5 failed; the same 5 fail without this change or need `tmux`.
 
-The refused list grew beyond the one decided on 2026-12-23 after looking at a real v1.0.7 profile:
-`pending_messages/`, `runtime/`, `state/`, `cache/`, `audio_cache/`, `image_cache/`, `log_hash_salt` and
-the database lock files `*.db.*`. They hold queued messages and session state of other users, their
-uploads, terminal environment snapshots and the salt for hashed IDs in logs.
+The first version refused a list of names. An independent review planted 63 files in a profile and
+could read 49 of them (other caches, uploads, `credentials.json`, `*.pem`, `id_rsa`, ...), so the rule
+is now an allowlist: only `SOUL.md`, `workspace/`, `plans/`, `skills/` and `memories/`, with
+secret-shaped names refused inside them too. The unit test plants a sample of those names.
 
 **Not tested:** real Azure model calls, frank-ingest itself, real campaign data, the VM, Caddy, ACR and
 `az vm run-command`, and long running times.

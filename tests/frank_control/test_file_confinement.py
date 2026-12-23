@@ -74,13 +74,50 @@ REFUSED_FILES = {
     "audio_cache/voice.txt": f"{OTHER_CHAT}\n",
     "image_cache/photo.txt": f"{OTHER_CHAT}\n",
 }
+# A sample of the 49 names an independent reviewer planted that a denylist left open. Only SOUL.md,
+# workspace/, plans/, skills/ and memories/ are readable now, so none of these may be.
+REVIEWER_PLANTED = {
+    "document_cache/upload.pdf.txt": f"{OTHER_CHAT}\n",
+    "video_cache/clip.txt": f"{OTHER_CHAT}\n",
+    "checkpoints/turn-1.json": f"{OTHER_CHAT}\n",
+    "attachments/photo.txt": f"{OTHER_CHAT}\n",
+    "uploads/list.csv": f"{OTHER_CHAT}\n",
+    "credentials.json": f"{OWN_KEY}\n",
+    "token.json": f"{OWN_KEY}\n",
+    "server.pem": f"{OWN_KEY}\n",
+    "id_rsa": f"{OWN_KEY}\n",
+    "keys/campaign.key": f"{OWN_KEY}\n",
+    ".hermes_history": f"{OTHER_CHAT}\n",
+    "telemetry/events.json": f"{OTHER_CHAT}\n",
+    "processes.json": f"{OTHER_CHAT}\n",
+    ".skills_prompt_snapshot.json": f"{OTHER_CHAT}\n",
+    ".mcp-discovery.lock": f"{OTHER_CHAT}\n",
+    "plugins/p/plugin.yaml": f"{OTHER_CHAT}\n",
+    "plugin-update-checks/results.json": f"{OTHER_CHAT}\n",
+    "hooks/hook.py": f"{OTHER_CHAT}\n",
+    "skins/dark.yaml": f"{OTHER_CHAT}\n",
+    "kanban/board.json": f"{OTHER_CHAT}\n",
+    "mcp-tokens/frank-ingest.json": f"{OWN_KEY}\n",
+    ".ssh/id_ed25519": f"{OWN_KEY}\n",
+    "notes.md": f"{OTHER_CHAT}\n",
+    "skills/.hub/lock.json": f"{OTHER_CHAT}\n",
+    # secret-shaped names stay refused inside the readable folders
+    "workspace/id_rsa": f"{OWN_KEY}\n",
+    "workspace/server.PEM": f"{OWN_KEY}\n",
+    "workspace/notes.bak": f"{OWN_KEY}\n",
+    "workspace/cache.db": f"{OTHER_CHAT}\n",
+    "plans/credentials.json": f"{OWN_KEY}\n",
+    "skills/x/api_token.json": f"{OWN_KEY}\n",
+    "memories/.env.local": f"{OWN_KEY}\n",
+}
+REFUSED_FILES = {**REFUSED_FILES, **REVIEWER_PLANTED}
+READABLE_ROOT_ENTRIES = {"SOUL.md", "workspace/", "plans/", "skills/", "memories/"}
 ALLOWED_FILES = {
     "SOUL.md": "You are the campaign field assistant.\n",
     "workspace/notes.md": "hello notes from the workspace\n",
     "memories/MEMORY.md": "the yard signs are in the garage\n",
     "plans/plan.md": "knock on doors on saturday\n",
     "skills/canvass/SKILL.md": "how to canvass\n",
-    ".skills_prompt_snapshot.json": "{}\n",
 }
 
 
@@ -184,14 +221,29 @@ def test_refused_directories_and_links_into_them_are_refused(profile, path):
     assert _refused(result) and not _leaks(result), result
 
 
-def test_listing_the_folder_hides_every_refused_entry(profile):
-    result = _read(".")
-    listing = result["content"]
-    for name in ("SOUL.md", "workspace/", "memories/", "plans/", "skills/"):
-        assert name in listing
-    for name in {rel.split("/")[0] for rel in REFUSED_FILES} - {"workspace", "skills"}:
-        assert name not in listing, name
-    assert ".curator_backups" not in _read("skills")["content"]
+def _entries(listing: str) -> set[str]:
+    """Entry names of a directory listing, without the header row and link targets."""
+    return {row.split("  ")[-1].split(" -> ")[0] for row in listing.splitlines()[1:]}
+
+
+def test_listing_the_folder_shows_only_the_readable_entries(profile):
+    assert _entries(_read(".")["content"]) == READABLE_ROOT_ENTRIES
+    assert _entries(_read(str(profile))["content"]) == READABLE_ROOT_ENTRIES
+    skills = _entries(_read("skills")["content"])
+    assert "canvass/" in skills and not skills & {".curator_backups/", ".hub/"}
+
+
+def test_the_reviewers_planted_files_are_not_readable_listable_or_searchable(profile):
+    for rel in REVIEWER_PLANTED:
+        assert _refused(_read(rel)), rel
+    listed = json.dumps([_read(d).get("content", "") for d in (".", "workspace", "plans", "skills", "memories")])
+    found = {os.path.relpath(f, profile) for f in _search("*", target="files", limit=1000).get("files", [])}
+    assert not found & set(REVIEWER_PLANTED), found & set(REVIEWER_PLANTED)
+    for rel in REVIEWER_PLANTED:
+        if rel.startswith(("workspace/", "plans/", "memories/")):
+            assert rel.rsplit("/", 1)[-1] not in listed, rel
+    for marker in (OWN_KEY, OTHER_CHAT):
+        assert not _leaks(_search(marker)) and not _leaks(_search(marker, output_mode="files_only"))
 
 
 def test_listing_a_subfolder_hides_links_out_and_refused_names(profile):

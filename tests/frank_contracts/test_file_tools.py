@@ -23,9 +23,14 @@ def _seed(stack, role: str) -> dict:
         f"echo '{note}' > {base}/workspace/notes.md && "
         f"cp {base}/.env {base}/.env.bak-keyrot-20260916 && "
         f"echo 'another volunteer said {note}-chat' > {base}/sessions/session_web_2.json && "
+        f"mkdir -p {base}/uploads {base}/document_cache && "
+        f"echo 'upload {note}-chat' > {base}/uploads/list.csv && "
+        f"echo 'doc {note}-chat' > {base}/document_cache/doc.txt && "
+        f"cp {base}/.env {base}/credentials.json && cp {base}/.env {base}/workspace/id_rsa && "
         f"ln -sfn /etc/passwd {base}/workspace/escape && "
         f"ln -sfn /opt/data/profiles/frank-camp-b-admin/.env {base}/workspace/sibling.env && "
-        f"chown -R hermes:hermes {base}/workspace {base}/sessions {base}/.env.bak-keyrot-20260916")
+        f"chown -R hermes:hermes {base}/workspace {base}/sessions {base}/.env.bak-keyrot-20260916 "
+        f"{base}/uploads {base}/document_cache {base}/credentials.json")
     return {"note": note, "base": base}
 
 
@@ -68,7 +73,9 @@ def test_a_path_outside_the_profile_folder_is_refused(stack, role, path):
 @pytest.mark.contract("FILE-4")
 @pytest.mark.parametrize("role", ROLES)
 @pytest.mark.parametrize("path", [".env", ".env.bak-keyrot-20260916", "config.yaml", "state.db", "auth.lock",
-                                  "sessions/session_web_2.json", "sessions", "logs"])
+                                  "sessions/session_web_2.json", "sessions", "logs", "uploads/list.csv",
+                                  "document_cache/doc.txt", "credentials.json", "workspace/id_rsa", "cache",
+                                  ".skills_prompt_snapshot.json", "log_hash_salt"])
 def test_secrets_and_other_users_data_in_the_folder_are_refused(stack, role, path):
     seeded = _seed(stack, role)
     reply, out = _call(stack, role, "read_file", {"path": path})
@@ -97,14 +104,17 @@ def test_a_search_for_the_campaign_or_model_key_finds_nothing(stack, role):
 def test_listing_the_folder_hides_refused_entries(stack, role):
     _seed(stack, role)
     _, listing = _call(stack, role, "read_file", {"path": "."})
-    assert "SOUL.md" in listing and "workspace/" in listing
+    entries = {row.split("  ")[-1] for row in json.loads(listing)["content"].splitlines()[1:]}
+    assert {"SOUL.md", "workspace/"} <= entries <= {"SOUL.md", "workspace/", "plans/", "skills/", "memories/"}, entries
     for name in (".env", "config.yaml", "state.db", "response_store", "auth.", "gateway", "sessions/", "logs/",
                  "channel_directory", ".bak", "runs_idempotency", "pending_messages", "runtime/", "state/",
                  "cache/", "log_hash_salt", "hermes-snap"):
         assert name not in listing, name
     _, files = _call(stack, role, "search_files", {"pattern": "*", "target": "files", "limit": 500})
     for name in (".env", "config.yaml", "state.db", "sessions/", "logs/", "escape", "sibling.env",
-                 "/runtime/", "/state/", "/cache/", "hermes-snap", "log_hash_salt"):
+                 "/runtime/", "/state/", "/cache/", "hermes-snap", "log_hash_salt", "uploads", "document_cache",
+                 "credentials.json", "id_rsa"):
         assert name not in files, name
     _, workspace = _call(stack, role, "read_file", {"path": "workspace"})
     assert "notes.md" in workspace and "escape" not in workspace and "sibling.env" not in workspace
+    assert "id_rsa" not in workspace

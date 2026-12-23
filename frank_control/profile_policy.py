@@ -70,8 +70,8 @@ DEFAULTS: dict[str, Any] = {
 # account authorization, to every saved list, including this one.
 #
 # ``file_read`` (read_file and search_files, nothing else from ``file``) was added for v1.0.7. Under a
-# frank profile both tools reach only that profile's own folder, minus its secrets, databases and
-# other users' data; the limit is in tools/builtin/files/profile_confinement.py and keys on the
+# frank profile both tools reach only SOUL.md, workspace/, plans/, skills/ and memories/ in that
+# profile's own folder; the limit is in tools/builtin/files/profile_confinement.py and keys on the
 # profile name, so no setting can turn it off.
 FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search", "file_read"]
 
