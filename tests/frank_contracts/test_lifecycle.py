@@ -86,7 +86,8 @@ def test_documented_gateway_restart_applies_a_refreshed_tool_list(ready):
     ready.chat_when_ready("camp-a", "volunteer", "SAY:refreshed")
     names = tool_names(ready.model_calls("SAY:refreshed")[-1])
     assert {"submit_result", "get_list_voters", "get_my_lists"} <= {n.rsplit("__", 1)[-1] for n in names}
-    assert not names & {"terminal", "execute_code", "write_file", "read_file"}
+    assert not names & {"terminal", "execute_code", "write_file", "patch"}
+    assert {"read_file", "search_files"} <= names  # the allowlist's read-only file tools, confined
 
 
 @pytest.mark.contract("BOOT-7")

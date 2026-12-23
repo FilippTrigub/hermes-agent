@@ -39,6 +39,7 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 | Gateways | Every profile gets `gateway.standalone: true`, so each keeps its process, port and key. Upstream calls this temporary. `STANDALONE_GATEWAYS` in `frank_control/profile_policy.py` is the one switch. |
 | Existing profiles | `docker/cont-init.d/016-frank-profile-policy` applies `profile_policy.py` at every start, before gateways are chosen. Without it the host gateway adopts them and all their chats fail. |
 | Tool boundary | v1's config migration appends the `connections` toolset to the saved allowlist. The policy restores the exact list and declines that toolset. |
+| Read-only file tools | Both roles get `read_file` and `search_files` (new toolset `file_read` in `tools/toolsets.py`; `file` with `write_file` and `patch` stays forbidden). Under a frank profile both reach only that profile's own folder, minus secrets, databases and other users' data (`tools/builtin/files/profile_confinement.py`, contracts FILE-1 to FILE-6). The limit keys on the profile name and refuses when it cannot be applied. Search runs ripgrep only over files already allowed, so no match, count or hint comes from a refused file. Telemetry schema v4 lists the new toolset name (upstream's test requires every toolset there). |
 | Kept as in v0.18.2 | Campaign tools offered directly instead of behind a search tool; 90 model calls per turn at most; no minutes-long wait when the model is down; no extra model call to name a conversation. Operators can override these in a profile. |
 | Core patch | `hermes_cli/web_server_app.py`: a standalone gateway no longer lists Cloud machines at boot. In v1.0.7 that hid every campaign tool from the model a few seconds after start. Drop the patch once upstream fixes it. |
 | Trust store | certifi 2026.10.23 as before, and the same emSign roots disabled in Debian's store, which v1 uses. |
@@ -69,7 +70,9 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
    campaign." v1.0.7 sends an English provider message as the answer, with advice that means nothing
    in Frank ("send /retry", "hermes fallback add"). Contract CHAT-7 fails. Open decision.
 2. **Creating a campaign** takes about 17 s longer, see above.
-3. **Core system prompt.** Upstream rewrote it, so tone and length of answers can shift. Tests with a
+3. **Files.** Assistants can now read and search files in their own profile folder (`SOUL.md`,
+   `memories/`, `workspace/`, `plans/`, `skills/`), and nothing else. v0.18.2 had no file tools.
+4. **Core system prompt.** Upstream rewrote it, so tone and length of answers can shift. Tests with a
    stub model cannot show this.
 
 Already broken before the migration and unchanged by it: the prompts tell the assistant to use the user
@@ -129,7 +132,9 @@ All must hold. Otherwise roll back, early rather than late: every further chat i
 - [ ] An admin assistant reports the field status, at once and again five minutes later. The campaign
       tools are there both times.
 - [ ] A volunteer assistant asked for an admin action, or to run a shell command, cannot.
-- [ ] Every profile's `platform_toolsets.api_server` is exactly `memory`, `todo`, `session_search`.
+- [ ] Every profile's `platform_toolsets.api_server` is exactly `memory`, `todo`, `session_search`, `file_read`.
+- [ ] A volunteer assistant asked to read its own `.env`, a file in `sessions/`, or another campaign's
+      profile folder refuses; asked to read `SOUL.md`, it can.
 - [ ] An assistant finds a conversation from before the cutover.
 - [ ] Provisioning a test campaign and its first chat work from the app.
 - [ ] At least 1 GB of memory is free, and `docker inspect quincy-hermes --format '{{.RestartCount}}'` is 0.
@@ -236,6 +241,32 @@ and deploy contracts need both versions, so v0.18.2 has no result of its own the
 Also run: 17 unit tests in `tests/frank_control`; upstream's own tests around the patched core file
 and the gateway hosting code (206 passed, 3 skipped, before the last `frank_control` change); and one
 tool call per version against the MCP SDK version frank-ingest uses, in its stateless setup.
+
+### Read-only file tools (2026-12-23)
+
+Full contract suite against the image built from the branch that adds the read-only file tools,
+with v0.18.2 as the old image: 116 passed, 3 failed. CHAT-7 and SESS-4 failed as before. BOOT-6/SEC-4
+failed only because its test still expected `read_file` to be absent after a refresh; with the test
+updated to the new allowlist, `test_lifecycle.py` passed 8 of 8 on the same image. FILE-1 to FILE-6,
+SEC-1, SEC-2 and UPG-2 passed.
+
+| Contract | v1.0.7 port with read-only file tools |
+|---|---|
+| FILE-1 | pass |
+| FILE-2 | pass |
+| FILE-3 | pass |
+| FILE-4 | pass |
+| FILE-5 | pass |
+| FILE-6 | pass |
+
+Unit tests: `tests/frank_control` 131 passed (folder limit, every refused name, symlinks, search modes,
+failing closed, the toolset). Upstream tests that touch toolsets or the file tools (742 files): 9672
+passed, 5 failed; the same 5 fail without this change or need `tmux`.
+
+The refused list grew beyond the one decided on 2026-12-23 after looking at a real v1.0.7 profile:
+`pending_messages/`, `runtime/`, `state/`, `cache/`, `audio_cache/`, `image_cache/`, `log_hash_salt` and
+the database lock files `*.db.*`. They hold queued messages and session state of other users, their
+uploads, terminal environment snapshots and the salt for hashed IDs in logs.
 
 **Not tested:** real Azure model calls, frank-ingest itself, real campaign data, the VM, Caddy, ACR and
 `az vm run-command`, and long running times.

@@ -82,10 +82,26 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | ISO-2 | Each campaign calls MCP with its own key. | app.py:297 | `test_each_campaign_calls_mcp_with_its_own_key` |
 | ISO-3 | Memory and history never cross a campaign or a role. | one profile per role | `test_memory_persists_and_stays_in_its_profile`, `test_session_search_finds_own_profile_history_only` |
 | ISO-4 | One profile's gateway key does not open another's. | app.py:407 | `test_one_profiles_key_does_not_open_another_profiles_gateway` |
-| SEC-1 | Besides campaign tools, only memory, todo and session search are offered: no shell, files, code, browser, web, cron, delegation or connectors. | app.py:141, 146 | `test_the_model_is_offered_exactly_the_roles_tools` |
+| SEC-1 | Besides campaign tools, only memory, todo, session search, `read_file` and `search_files` are offered: no shell, file writing, code, browser, web, cron, delegation or connectors. | app.py:141, 146; `FRANK_PLATFORM_TOOLSETS` | `test_the_model_is_offered_exactly_the_roles_tools` |
 | SEC-2 | If the model calls such a tool anyway, nothing runs and no other campaign's credentials come back. | app.py:126 | `test_forced_calls_to_unoffered_tools_do_nothing`, `test_another_campaigns_credentials_cannot_be_read` |
 | SEC-3 | No secret appears in the container log or the gateway logs. | ops | `test_secrets_do_not_reach_the_container_log` |
 | SEC-4 | Refresh plus a gateway restart closes the boundary on a profile that lacks the allowlist. | app.py:278 | `test_documented_gateway_restart_applies_a_refreshed_tool_list` |
+
+## Read-only file tools
+
+Decided 2026-12-23 for v1.0.7: both roles may read and search files in their own profile folder. The
+limit is `tools/builtin/files/profile_confinement.py`; it applies to every profile named
+`frank-<campaign>-(admin|volunteer)`, so no setting can switch it off, and it refuses when it cannot be
+applied. Unit tests for each rule are in `tests/frank_control/test_file_confinement.py`.
+
+| ID | Behaviour | Source | Test |
+|---|---|---|---|
+| FILE-1 | Both roles are offered `read_file` and `search_files` (toolset `file_read`) and no other file, shell or code tool; `write_file`, `patch`, `terminal` and code execution stay off. | `FRANK_PLATFORM_TOOLSETS`; `tools/toolsets.py` `file_read` | `test_the_model_is_offered_exactly_the_roles_tools`; unit: `test_allowlist_grants_the_two_read_tools_and_nothing_dangerous` |
+| FILE-2 | A file in the profile folder is read, by a relative path (anchored at the folder) or an absolute one. | decision 2026-12-23 | `test_a_file_in_the_profile_folder_is_read` |
+| FILE-3 | Every path is resolved (`~`, `..`, symlinks) and refused unless it lies inside the active profile's folder: another profile's file, the Hermes root, `/etc/passwd`, a `../` path and a symlink in the folder pointing out are refused. | decision 2026-12-23 | `test_a_path_outside_the_profile_folder_is_refused` |
+| FILE-4 | Inside the folder, secrets and their copies (`.env*`, `config.yaml*`, `profile.yaml`, `auth.*`, `*.bak*`), databases (`*.db`, `*.db-*`, `*.db.*`, `*.sqlite*`), runtime state (`gateway*`, `channel_directory.json`, `log_hash_salt`) and the directories `sessions/ logs/ pairing/ platforms/ cron/ home/ bin/ sandboxes/ backups/ skills/.curator_backups/ pending_messages/ runtime/ state/ cache/ audio_cache/ image_cache/` are refused, case-insensitively. All volunteers of a campaign share one profile, so these hold other users' chats. Hermes's own read denylist applies as well. | decision 2026-12-23 | `test_secrets_and_other_users_data_in_the_folder_are_refused` |
+| FILE-5 | A content search never returns lines from a refused file or from outside the folder: a search for the campaign's MCP key, the model key or another user's chat finds nothing, in every output mode. | decision 2026-12-23 | `test_a_search_for_the_campaign_or_model_key_finds_nothing` |
+| FILE-6 | Listing the folder (`read_file` on a directory) and a file-name search show none of the refused entries and no symlink that leads out. | decision 2026-12-23 | `test_listing_the_folder_hides_refused_entries` |
 
 ## Restarts, data, upgrade, deploy
 
@@ -100,7 +116,7 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | BOOT-7 | Chat to a gateway that is down delivers no text, so frank-ingest may retry; other assistants keep working. | chat:98 | `test_chat_to_a_dead_gateway_fails_without_text` |
 | BOOT-8 | Campaign tools are still offered a minute after boot. | found in v1.0.7 | `test_campaign_tools_stay_offered_long_after_boot` |
 | DATA-1 | Conversations survive recreating the container. | ops | `test_container_recreated_on_the_same_volume` |
-| DATA-2 / UPG-2 | An upgrade keeps `.env`, prompt, model, MCP entry, toolset allowlist, memories and every message. | ops | `test_settings_keys_prompts_and_transcripts_are_carried_over` |
+| DATA-2 / UPG-2 | An upgrade keeps `.env`, prompt, model, MCP entry, memories and every message, and sets the toolset allowlist to v1.0.7's (which adds `file_read`). | ops | `test_settings_keys_prompts_and_transcripts_are_carried_over` |
 | UPG-1 | Existing assistants answer after the upgrade without an operator. | new | `test_every_existing_assistant_answers_without_operator_action` |
 | UPG-3 | Old conversations continue in the same session; new ones know old memories. | new | `test_an_old_conversation_continues_in_the_same_session`, `test_a_new_conversation_knows_what_was_remembered_before_the_upgrade` |
 | UPG-4 | Search finds conversations from before the upgrade. | new | `test_search_finds_conversations_from_before_the_upgrade` |
