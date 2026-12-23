@@ -1,0 +1,87 @@
+"""Frank: the API caller's ``X-Hermes-Session-Key`` (``web:<user id>``) reaches the turn as its own value.
+
+Under session authority a chat turn runs on the session's internal route key
+(``agent:main:api_server:dm:<id>``), so the header's value would otherwise never reach the tools
+that need to know which signed-in user the turn is for (the frank-ingest MCP metadata, session
+search). It rides the admission's settings and is bound beside the route key, never in its place.
+"""
+from types import SimpleNamespace
+
+import pytest
+
+from gateway.session_api_turn import admit_api_turn, api_session_vars
+from gateway.session_context import (
+    bound_session_key, bound_user_key, clear_session_vars, reset_session_vars, set_session_vars)
+from tests.gateway.session_claims import claim
+
+
+def test_the_user_key_is_bound_only_in_its_own_context(monkeypatch):
+    monkeypatch.setenv("HERMES_SESSION_USER_KEY", "web:99")
+    reset_session_vars()
+    assert bound_user_key() == ""
+    tokens = set_session_vars(platform="api_server", session_key="agent:main:api_server:dm:s", user_key="web:5")
+    assert bound_user_key() == "web:5"
+    assert bound_session_key() == "agent:main:api_server:dm:s"
+    clear_session_vars(tokens)
+    assert bound_user_key() == ""
+
+
+def test_binding_without_a_user_key_leaves_none():
+    reset_session_vars()
+    tokens = set_session_vars(platform="api_server", session_key="web:5")
+    try:
+        assert bound_user_key() == ""
+    finally:
+        clear_session_vars(tokens)
+
+
+async def _executing(owner, ref, row, check):
+    from gateway.session_ingress import execute_admission
+    from gateway.session_results import execution_result
+
+    async def handle(event):
+        check()
+        execution_result.get()["result"] = {"final_response": "ok"}
+        return "ok"
+    owner.runner._handle_message = handle
+    return await execute_admission(owner, ref, claim(owner, ref, row))
+
+
+@pytest.mark.asyncio
+async def test_an_admitted_chat_turn_carries_the_callers_key(api, owner):
+    _, ref, row = admit_api_turn(api, session_id="s7", gateway_session_key="web:7",
+                                 user_message="hello", conversation_history=[])
+    seen = {}
+    assert await _executing(owner, ref, row, lambda: seen.update(api_session_vars())) == "ok"
+    assert seen["user_key"] == "web:7"
+
+
+@pytest.mark.asyncio
+async def test_a_turn_without_the_header_has_no_user_key(api, owner):
+    _, ref, row = admit_api_turn(api, session_id="anon", user_message="hello", conversation_history=[])
+    seen = {}
+    assert await _executing(owner, ref, row, lambda: seen.update(api_session_vars())) == "ok"
+    assert not seen.get("user_key")
+
+
+@pytest.mark.asyncio
+async def test_the_turns_session_env_binds_the_user_key_beside_the_route(api, owner):
+    from gateway.run import GatewayRunner
+
+    _, ref, row = admit_api_turn(api, session_id="s8", gateway_session_key="web:8",
+                                 user_message="hello", conversation_history=[])
+    live = owner.sessions[ref.session_id]
+    context = SimpleNamespace(source=live.source, session_key=live.route, session_id=ref.session_id,
+                              actor_user_id=None, actor_user_name=None, turn_event=None)
+    runner = SimpleNamespace(adapters={})
+    seen = {}
+
+    def check():
+        tokens = GatewayRunner._set_session_env(runner, context)
+        try:
+            seen.update(user=bound_user_key(), route=bound_session_key())
+        finally:
+            clear_session_vars(tokens)
+    assert await _executing(owner, ref, row, check) == "ok"
+    assert seen == {"user": "web:8", "route": live.route}
+

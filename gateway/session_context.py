@@ -70,6 +70,11 @@ _SESSION_ASYNC_DELIVERY = ContextVar("HERMES_SESSION_ASYNC_DELIVERY", default=_U
 # or child-process export: a bound id alone cannot authorize detached delivery.
 _SESSION_HISTORY_DELIVERY = ContextVar("HERMES_SESSION_HISTORY_DELIVERY", default=_UNSET)
 
+# Frank: the API caller's own ``X-Hermes-Session-Key`` (``web:<user id>``). Under session authority
+# ``_SESSION_KEY`` holds the session's internal route instead, so the signed-in user rides here,
+# beside it. Request-local like history delivery: no env fallback, no child-process export.
+_SESSION_USER_KEY = ContextVar("HERMES_SESSION_USER_KEY", default=_UNSET)
+
 # Cron auto-delivery vars, set per-job in run_job() so concurrent jobs don't clobber.
 _CRON_AUTO_DELIVER_PLATFORM = ContextVar("HERMES_CRON_AUTO_DELIVER_PLATFORM", default=_UNSET)
 _CRON_AUTO_DELIVER_CHAT_ID = ContextVar("HERMES_CRON_AUTO_DELIVER_CHAT_ID", default=_UNSET)
@@ -160,6 +165,12 @@ def scoped_session_key(session_key: str) -> Iterator[None]:
         _SESSION_KEY.reset(token)
 
 
+def bound_user_key() -> str:
+    """Frank: the API caller's ``X-Hermes-Session-Key`` bound to THIS turn, ``""`` when none is."""
+    value = _SESSION_USER_KEY.get()
+    return "" if value is _UNSET else value
+
+
 def bound_session_key() -> str:
     """The route key bound in THIS context, ``""`` when none is: no ``os.environ`` fallback, so a
     thread that inherited no context never borrows another session's key."""
@@ -181,7 +192,7 @@ def set_session_vars(
     message_id: str = "", profile: str = "", cwd: str = "", async_delivery: bool = True,
     ui_session_id: str = "", cron_session: Any = _UNSET, parent_chat_id: str = "",
     session_history_delivery: str | None = None, actor_id: str | None = None, actor_name: str | None = None,
-    turn_event: Any = None,
+    turn_event: Any = None, user_key: str | None = None,
 ) -> list:
     """Set all session context variables and return reset tokens.  Call
     ``clear_session_vars(tokens)`` in a ``finally``; not nestable, clearing resets every var
@@ -202,6 +213,7 @@ def set_session_vars(
     tokens.append(_SESSION_ASYNC_DELIVERY.set(bool(async_delivery)))
     tokens.append(_SESSION_HISTORY_DELIVERY.set(_UNSET if session_history_delivery is None else session_history_delivery))
     tokens.append(_SESSION_TURN_EVENT.set(turn_event))
+    tokens.append(_SESSION_USER_KEY.set(user_key or ""))
     _runtime_cwd("set_session_cwd", cwd)
     return tokens
 
@@ -217,6 +229,7 @@ def clear_session_vars(tokens: list) -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _SESSION_USER_KEY.set("")
     _runtime_cwd("clear_session_cwd")
 
 
@@ -231,6 +244,7 @@ def reset_session_vars() -> None:
     _SESSION_ASYNC_DELIVERY.set(_UNSET)
     _SESSION_HISTORY_DELIVERY.set(_UNSET)
     _SESSION_TURN_EVENT.set(None)
+    _SESSION_USER_KEY.set(_UNSET)
     _runtime_cwd("clear_session_cwd")
 
 

@@ -28,7 +28,7 @@ _TOOL_SINKS = {'tool_start_callback', 'tool_complete_callback'}
 _SETTING_KEYS = ('ephemeral_system_prompt', 'requested_model', 'requested_provider',
                  'model_options', 'route', 'session_model', 'confirmed_runtime_lock',
                  'requested_runtime', 'route_source', 'room_dispatch', 'room_execution_policy',
-                 'session_history_delivery')
+                 'session_history_delivery', 'user_key')
 _OWNER_SCOPE_RE = re.compile(r'[0-9a-f]{64}')
 
 
@@ -82,11 +82,13 @@ def _valid_owner_scope(value):
 
 def api_session_vars():
     """Session-context fields an executing API admission binds beyond the shared source:
-    #98619 history-delivery provenance. ``{}`` when no API admission is executing."""
+    #98619 history-delivery provenance, and (Frank) the caller's own session key. ``{}`` when no
+    API admission is executing."""
     current = api_execution.get()
     if current is None:
         return {}
-    return {'session_history_delivery': current['settings'].get('session_history_delivery') or ''}
+    return {'session_history_delivery': current['settings'].get('session_history_delivery') or '',
+            'user_key': current['settings'].get('user_key') or ''}
 
 
 def check_api_settings(adapter, settings):
@@ -161,6 +163,8 @@ def admit_api_steps(adapter, **kwargs):
     sid = authority.logical_owner(sid)
     authority._require_admission_open()
     settings = {key: kwargs.get(key) for key in _SETTING_KEYS}
+    # Frank: the caller's own X-Hermes-Session-Key, which the turn binds beside its route key.
+    settings['user_key'] = kwargs.get('gateway_session_key') or None
     # Route credentials remain in the server's configuration, never admission JSON.
     route = settings.get('route')
     if route and route.get('api_key'):
