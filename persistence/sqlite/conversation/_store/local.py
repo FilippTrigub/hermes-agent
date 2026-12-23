@@ -16,6 +16,12 @@ API_BINDING_PREFIX = 'gateway.api.binding.v1.'
 API_DECLARED_PREFIX = 'gateway.api.conversation.v1.'
 
 
+# Frank: the X-Hermes-Session-Key (``web:<user id>``) an API session was opened with, keyed by the
+# session id. Written once when the session is first bound and never overwritten (the binding
+# rewrites ``sessions.session_key`` to the route), so it names whose chat this is.
+FRANK_SESSION_OWNER_PREFIX = 'frank.session.owner.v1.'
+
+
 def _policy_target(raw):
     """Current physical target a creation receipt routes to; None for a malformed receipt, which
     then stays (its own reads already refuse it as ``storage_unavailable``) and cannot abort

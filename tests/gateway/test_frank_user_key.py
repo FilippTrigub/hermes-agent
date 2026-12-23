@@ -85,3 +85,36 @@ async def test_the_turns_session_env_binds_the_user_key_beside_the_route(api, ow
     assert await _executing(owner, ref, row, check) == "ok"
     assert seen == {"user": "web:8", "route": live.route}
 
+
+# -- the owner of each API session ------------------------------------------------------------------
+
+def _owner_of(owner, session_id):
+    from persistence.sqlite.conversation._store.local import FRANK_SESSION_OWNER_PREFIX
+    return owner.persistence.state_meta.get(FRANK_SESSION_OWNER_PREFIX + session_id)
+
+
+def test_a_new_session_records_the_callers_key_as_its_owner(api, owner):
+    admit_api_turn(api, session_id="own", gateway_session_key="web:7", user_message="hi", conversation_history=[])
+    assert _owner_of(owner, "own") == "web:7"
+
+
+def test_the_owner_is_never_overwritten_by_a_later_caller(api, owner):
+    admit_api_turn(api, session_id="own", gateway_session_key="web:7", user_message="hi", conversation_history=[])
+    admit_api_turn(api, session_id="own", gateway_session_key="web:9", request_id="two",
+                   user_message="again", conversation_history=[])
+    assert _owner_of(owner, "own") == "web:7"
+
+
+def test_a_session_opened_without_the_header_has_no_owner(api, owner):
+    admit_api_turn(api, session_id="anon", user_message="hi", conversation_history=[])
+    admit_api_turn(api, session_id="anon", gateway_session_key="web:7", request_id="two",
+                   user_message="again", conversation_history=[])
+    assert _owner_of(owner, "anon") is None
+
+
+def test_a_session_from_before_the_owner_record_gets_none(api, owner):
+    from persistence.conversation.sessions import NewSession
+    owner.persistence.sessions.create(NewSession(session_id="legacy", source="api_server"))
+    admit_api_turn(api, session_id="legacy", gateway_session_key="web:7", user_message="hi", conversation_history=[])
+    assert _owner_of(owner, "legacy") is None
+

@@ -31,6 +31,7 @@ def bind_api(holder, *, epoch, session_id, route, storage_source, title, declare
     routing origin and entry as dicts, *receipt* the binding receipt before the write stamps an adopted key,
     *now* the epoch seconds a new row starts at and *gate* the admission gate (decided, or a callable answered inside the write)."""
     from ..conversation._store.local import API_BINDING_PREFIX as _BINDING_PREFIX, API_DECLARED_PREFIX as _DECLARED_PREFIX
+    from ..conversation._store.local import FRANK_SESSION_OWNER_PREFIX
     receipt = dict(receipt)
 
     def write(conn):
@@ -73,6 +74,8 @@ def bind_api(holder, *, epoch, session_id, route, storage_source, title, declare
         # the declared-key registry above already refused a key owned by another session, and any
         # other stored key (another conversation's, a foreign route) still conflicts.
         legacy_key = declared_key or caller_key
+        # Frank: the caller owns a session it creates, or one an earlier release stamped with its key.
+        owner_key = caller_key if caller_key and (row is None or row['session_key'] == caller_key) else None
         if row is not None and row['session_key'] not in (None, '', route):
             if not legacy_key or row['session_key'] != legacy_key:
                 raise AuthorityRefusal('admission_conflict')
@@ -100,6 +103,9 @@ def bind_api(holder, *, epoch, session_id, route, storage_source, title, declare
                      (route, _json(entry), now))
         conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)',
                      (_BINDING_PREFIX + session_id, _json(receipt)))
+        if owner_key:
+            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING',
+                         (FRANK_SESSION_OWNER_PREFIX + session_id, owner_key))
     holder._execute_write(write)
 
 
