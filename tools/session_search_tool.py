@@ -630,6 +630,8 @@ def session_search(
     sort: str = None,
     # Cross-profile (any shape)
     profile: str = None,
+    # Frank: set only by tools.frank_session_scope, which has already scoped ``db``.
+    _frank_scoped: bool = False,
 ) -> str:
     """Single-shape tool. Mode inferred from which args are set.
 
@@ -642,6 +644,20 @@ def session_search(
     ``@session:<profile>/<id>`` link). Scroll wins over read/discovery when an
     anchor is set — the agent has asked for a specific slice.
     """
+    # Frank: in a campaign profile, search only the signed-in user's own sessions in
+    # this profile. See tools/frank_session_scope.py.
+    if not _frank_scoped:
+        from tools.frank_session_scope import frank_profile_name, scoped_session_search
+
+        own_profile = frank_profile_name()
+        if own_profile:
+            return scoped_session_search(
+                own_profile, query=query, role_filter=role_filter, limit=limit, db=db,
+                current_session_id=current_session_id, session_id=session_id,
+                around_message_id=around_message_id, window=window, sort=sort,
+                profile=profile,
+            )
+
     if db is None:
         try:
             from hermes_state import SessionDB
