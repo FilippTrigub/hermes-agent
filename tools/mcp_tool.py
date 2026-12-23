@@ -3856,6 +3856,29 @@ def _mark_server_call_started(server: Any) -> None:
         mark_tool_call()
 
 
+# The MCP server that is told which signed-in user a tool call is for, and the
+# request-metadata key it reads. Both sides of that contract must match exactly.
+_SESSION_KEY_META_SERVER = "frank-ingest"
+_SESSION_KEY_META_KEY = "quincy/session-key"
+
+
+def _session_key_meta(server_name: str) -> Optional[dict]:
+    """Request metadata carrying the current session key, for frank-ingest only.
+
+    Must be called on the agent's thread, before the call moves to the MCP
+    event loop: that loop does not see the request's context variables.
+    Returns None for every other server, and when no session key is bound.
+    """
+    if server_name != _SESSION_KEY_META_SERVER:
+        return None
+    from gateway.session_context import get_bound_session_key
+
+    session_key = get_bound_session_key()
+    if not session_key:
+        return None
+    return {_SESSION_KEY_META_KEY: session_key}
+
+
 def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
     """Return a sync handler that calls an MCP tool via the background loop.
 
@@ -3931,6 +3954,10 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                     "error": f"MCP server '{server_name}' is not connected"
                 }, ensure_ascii=False)
 
+        # Read here, on the agent's thread: _call runs on the MCP loop, which
+        # does not inherit this request's session context.
+        call_meta = _session_key_meta(server_name)
+
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
@@ -3940,7 +3967,12 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
                 # it and detect the gateway platform / session for routing.
                 server._pending_call_context = contextvars.copy_context()
                 try:
-                    result = await server.session.call_tool(tool_name, arguments=args)
+                    if call_meta:
+                        result = await server.session.call_tool(
+                            tool_name, arguments=args, meta=call_meta,
+                        )
+                    else:
+                        result = await server.session.call_tool(tool_name, arguments=args)
                 finally:
                     server._pending_call_context = None
             # MCP CallToolResult has .content (list of content blocks) and .isError

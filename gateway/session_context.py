@@ -327,6 +327,17 @@ def get_session_env(name: str, default: str = "") -> str:
     return os.getenv(name, default)
 
 
+def get_bound_session_key() -> str:
+    """The session key bound to the current task by ``set_session_vars``, or ``""``.
+
+    Unlike ``get_session_env("HERMES_SESSION_KEY")``, this never falls back to
+    ``os.environ``: a process-wide value belongs to no particular request, so a
+    caller that must identify the request's own user gets ``""`` instead.
+    """
+    value = _SESSION_KEY.get()
+    return "" if value is _UNSET else value
+
+
 def async_delivery_supported() -> bool:
     """Whether the current session can deliver a background completion later.
 
