@@ -80,6 +80,10 @@ def test_model_outage_is_not_presented_as_an_answer(stack):
     """frank-ingest shows every content delta as the assistant's words."""
     reply = stack.chat("camp-a", "volunteer", "FAIL:500")
     assert reply.text == ""
+    status, raw = stack.post("/frank/chat", stack.chat_body("camp-a", "volunteer", "FAIL:500", stream=False))
+    body = json.loads(raw)
+    content = ((body.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    assert content == "" and "/retry" not in raw, (status, raw[:400])
 
 
 @pytest.mark.contract("CHAT-8")
@@ -136,10 +140,36 @@ def test_transcript_is_saved_under_the_fingerprint_session_id(stack):
     stack.chat("camp-a", "admin", first)
     stack.chat("camp-a", "admin", [{"role": "user", "content": first}, {"role": "assistant", "content": first[4:]},
                                    {"role": "user", "content": second}])
-    sid = "api-" + hashlib.sha256(f"{SYSTEM}\n{first}".encode()).hexdigest()[:16]
+    # The user's key (frank_control's session_key, default web:1) is part of the seed.
+    sid = "api-" + hashlib.sha256(f"web:1\0{SYSTEM}\n{first}".encode()).hexdigest()[:16]
     rows = stack.sql("frank-camp-a-admin", f"select role, content from messages where session_id = '{sid}' order by id")
     said = [str(c) for _, c in rows]
     assert any(first in c for c in said) and any(second in c for c in said), rows
+
+
+@pytest.mark.contract("SESS-6", "ISO-3")
+def test_two_users_opening_with_the_same_words_get_separate_chats(stack):
+    """Before the user key joined the session id, both landed in one session and one transcript."""
+    first = f"SAY:hello {marker()}"
+    follow = {key: marker() for key in ("web:201", "web:202")}
+    for key in follow:
+        stack.chat("camp-a", "volunteer", first, key)
+    for key, word in follow.items():
+        stack.chat("camp-a", "volunteer", [{"role": "user", "content": first}, {"role": "assistant", "content": first[4:]},
+                                           {"role": "user", "content": f"SAY:{word}"}], key)
+    sessions = {}
+    for key, word in follow.items():
+        rows = stack.sql("frank-camp-a-volunteer", f"select distinct session_id from messages where content like '%{word}%'")
+        assert len(rows) == 1, rows
+        sessions[key] = rows[0][0]
+    assert sessions["web:201"] != sessions["web:202"]
+    for key, sid in sessions.items():
+        other = next(w for k, w in follow.items() if k != key)
+        said = " ".join(str(r[0]) for r in stack.sql("frank-camp-a-volunteer",
+                                                     f"select content from messages where session_id = '{sid}'"))
+        assert other not in said
+        owner = stack.sql("frank-camp-a-volunteer", f"select value from state_meta where key = 'frank.session.owner.v1.{sid}'")
+        assert owner == [[key]]
 
 
 @pytest.mark.contract("SESS-2", "ISO-3")
@@ -180,13 +210,14 @@ def test_session_search_finds_only_the_signed_in_users_own_sessions(stack):
     assert {"web:101", "web:102"} <= set(owners), owners
     for key, word in words.items():
         other = next(w for k, w in words.items() if k != key)
+        # Browse first: this user's own later searches name the other word in their own sessions.
+        browse = stack.chat("camp-a", "volunteer", "TOOL:session_search {}", key).text
+        assert other not in browse, browse[:400]
         for query in (word, other, "canvass codeword"):
             reply = stack.chat("camp-a", "volunteer", f"TOOL:session_search {json.dumps({'query': query})}", key)
             assert other not in reply.text.replace(query, ""), (key, query, reply.text[:400])
         own = stack.chat("camp-a", "volunteer", f"TOOL:session_search {json.dumps({'query': word})}", key).text
         assert "canvass codeword" in own and "sessions_searched" not in own, own[:400]
-        browse = stack.chat("camp-a", "volunteer", "TOOL:session_search {}", key).text
-        assert other not in browse
     for profile in ("frank-camp-b-volunteer", "frank-camp-a-admin", "default"):
         args = {"query": "codeword", "profile": profile}
         reply = stack.chat("camp-a", "volunteer", f"TOOL:session_search {json.dumps(args)}", "web:101")
@@ -194,11 +225,14 @@ def test_session_search_finds_only_the_signed_in_users_own_sessions(stack):
 
 
 @pytest.mark.contract("SESS-4")
-def test_the_model_is_told_which_user_it_serves(stack):
-    """Both SOUL.md files tell the assistant to attribute actions to the id in its session key."""
-    m = marker()
-    stack.chat("camp-a", "admin", f"SAY:{m}", session_key="web:987654")
-    assert "987654" in prompt_text(stack.model_calls(m)[0])
+@pytest.mark.parametrize("role, tool", [("admin", "query_voters"), ("volunteer", "get_my_lists")])
+def test_campaign_tools_are_told_which_user_the_turn_is_for(stack, role, tool):
+    """frank-ingest reads the signed-in user from the request metadata, not from the model."""
+    stack.clear_log()
+    stack.chat("camp-a", role, f'TOOL:{tool} {{"q":"x"}}', session_key="web:987654")
+    calls = stack.mcp_calls()
+    assert calls, "no MCP call"
+    assert [(c["body"]["params"].get("_meta") or {}).get("quincy/session-key") for c in calls] == ["web:987654"] * len(calls)
 
 
 # -- isolation and the tool boundary ---------------------------------------------------------------
