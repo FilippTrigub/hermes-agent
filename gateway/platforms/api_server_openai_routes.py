@@ -71,6 +71,14 @@ def _result_flags(result: Any) -> tuple:
             bool(result.get("failed")), result.get("error"))
 
 
+def _log_withheld_failure_text(completion_id: str, text: Any) -> None:
+    """Frank: log the text a failed turn would have sent as its answer (CHAT-7)."""
+    if text:
+        from gateway.platforms.api_server import _redact_api_error_text
+        logger.warning("Chat completion %s ended in an error; its text was not sent as the answer: %s",
+                       completion_id, _redact_api_error_text(str(text))[:2000])
+
+
 def _budget_exhausted(result: Any) -> bool:
     """The turn ran out of its iteration budget; its final text is the agent's own wrap-up."""
     reason = str(result.get("turn_exit_reason") or "") if isinstance(result, dict) else ""
@@ -1044,6 +1052,10 @@ class OpenAICompatRoutesMixin:
             err_msg = _redact_api_error_text(err_msg)
         budget_exhausted = _budget_exhausted(result)
         finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, budget_exhausted=budget_exhausted)
+        if finish_reason == "error" and final_response:
+            # Frank: a failed turn's final_response is Hermes's failure copy, not an answer (see SSE path).
+            _log_withheld_failure_text(completion_id, final_response)
+            final_response = ""
         # Same #13437 identity contract as the SSE path: an explicit-header client is echoed
         # the stable id it sent; a fingerprint-derived (header-less) turn keeps reporting the
         # id the agent actually resolved, so headerless clients still learn where the turn went.
@@ -1247,7 +1259,11 @@ class OpenAICompatRoutesMixin:
             # content) can return a final_response without firing any content delta; emit it
             # once so the client does not see an empty stream (#31449). Mirrors
             # _ResponsesStream.collect_result for /v1/responses.
-            if not content_sent and not presentation_muted and isinstance(result, dict):
+            if not content_sent and finish_reason == "error" and isinstance(result, dict):
+                # Frank: a failed turn's final_response is Hermes's failure copy, not an answer; a client
+                # shows every content delta as the assistant's words. The finish chunk carries the error.
+                _log_withheld_failure_text(completion_id, result.get("final_response"))
+            elif not content_sent and not presentation_muted and isinstance(result, dict):
                 fallback_text = _resolve_media_to_data_urls(result.get("final_response") or "")
                 if fallback_text:
                     await response.write(_sse_frame(_chunk({"content": fallback_text})))
