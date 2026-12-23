@@ -846,7 +846,7 @@ def _names_launch_profile(profile: str) -> bool:
 
 
 def _derive_chat_session_id(system_prompt: Optional[str], first_user_message: str,
-                            profile: Optional[str] = None) -> str:
+                            profile: Optional[str] = None, user_key: Optional[str] = None) -> str:
     """Stable session id from the system prompt + first user message (constant across all
     turns of an Open WebUI-style conversation), so one Hermes session/sandbox is reused.
     A routed ``/p/<profile>/`` prefix namespaces the seed: the id keys process-wide state
@@ -856,6 +856,10 @@ def _derive_chat_session_id(system_prompt: Optional[str], first_user_message: st
     seed = f"{system_prompt or ''}\n{first_user_message}"
     if profile and profile != "default" and not _names_launch_profile(profile):
         seed = f"{profile}\0{seed}"
+    if user_key:
+        # Frank: the caller's X-Hermes-Session-Key (``web:<user id>``) is part of the identity, so two
+        # users who open with the same words never share a session (their transcripts, their owner).
+        seed = f"{user_key}\0{seed}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
     return f"api-{digest}"
 

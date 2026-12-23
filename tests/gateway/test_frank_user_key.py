@@ -118,3 +118,50 @@ def test_a_session_from_before_the_owner_record_gets_none(api, owner):
     admit_api_turn(api, session_id="legacy", gateway_session_key="web:7", user_message="hi", conversation_history=[])
     assert _owner_of(owner, "legacy") is None
 
+
+# -- one session per user, even for the same opening message ---------------------------------------
+
+def test_two_users_with_the_same_opening_get_different_sessions():
+    from gateway.platforms.api_server import _derive_chat_session_id
+    a = _derive_chat_session_id("system", "hello", None, user_key="web:1")
+    b = _derive_chat_session_id("system", "hello", None, user_key="web:2")
+    assert a != b and a.startswith("api-") and b.startswith("api-")
+    assert a == _derive_chat_session_id("system", "hello", None, user_key="web:1")
+
+
+def test_without_a_key_the_upstream_id_is_unchanged():
+    import hashlib
+    from gateway.platforms.api_server import _derive_chat_session_id
+    expected = "api-" + hashlib.sha256(b"system\nhello").hexdigest()[:16]
+    assert _derive_chat_session_id("system", "hello", None) == expected
+
+
+@pytest.mark.asyncio
+async def test_a_chat_its_user_had_before_the_upgrade_continues_in_place(api, owner):
+    """Production stamped the caller's key on each API session; that user keeps continuing it."""
+    from gateway.platforms.api_server import _derive_chat_session_id
+    from persistence.conversation.sessions import NewSession
+    legacy = _derive_chat_session_id("system", "hello", None)
+    keyed = _derive_chat_session_id("system", "hello", None, user_key="web:7")
+    owner.persistence.sessions.create(NewSession(session_id=legacy, source="api_server", session_key="web:7"))
+    request = SimpleNamespace(headers={})
+    chosen, err = await api._implicit_chat_session(request, keyed, legacy_id=legacy, user_key="web:7")
+    assert err is None and chosen == legacy
+    other, _ = await api._implicit_chat_session(
+        request, _derive_chat_session_id("system", "hello", None, user_key="web:8"), legacy_id=legacy, user_key="web:8")
+    assert other != legacy
+    # After the first continued turn the binding replaced the stamp; the owner record keeps it in place.
+    admit_api_turn(api, session_id=legacy, gateway_session_key="web:7", user_message="hi", conversation_history=[])
+    again, _ = await api._implicit_chat_session(request, keyed, legacy_id=legacy, user_key="web:7")
+    assert again == legacy
+
+
+@pytest.mark.asyncio
+async def test_an_unstamped_chat_from_before_the_upgrade_is_not_continued_by_anyone(api, owner):
+    from gateway.platforms.api_server import _derive_chat_session_id
+    from persistence.conversation.sessions import NewSession
+    legacy = _derive_chat_session_id("system", "hello", None)
+    keyed = _derive_chat_session_id("system", "hello", None, user_key="web:7")
+    owner.persistence.sessions.create(NewSession(session_id=legacy, source="api_server"))
+    chosen, err = await api._implicit_chat_session(SimpleNamespace(headers={}), keyed, legacy_id=legacy, user_key="web:7")
+    assert err is None and chosen == keyed

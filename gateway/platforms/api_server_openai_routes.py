@@ -945,8 +945,13 @@ class OpenAICompatRoutesMixin:
             # one Hermes session; namespaced by the routed profile (#123989).
             first_user = next(
                 (cm.get("content", "") for cm in conversation_messages if cm.get("role") == "user"), "")
-            session_id = _derive_chat_session_id(system_prompt, first_user, _api_request_profile.get())
-            session_id, lookup_error = await self._implicit_chat_session(request, session_id)
+            session_id = _derive_chat_session_id(system_prompt, first_user, _api_request_profile.get(),
+                                                 user_key=gateway_session_key)
+            # Frank: a chat its user had before the key joined the id continues where it was.
+            legacy_id = (_derive_chat_session_id(system_prompt, first_user, _api_request_profile.get())
+                         if gateway_session_key else None)
+            session_id, lookup_error = await self._implicit_chat_session(
+                request, session_id, legacy_id=legacy_id, user_key=gateway_session_key)
             if lookup_error is not None:
                 return lookup_error
         completion_id = f"chatcmpl-{uuid.uuid4().hex[:29]}"
@@ -1091,7 +1096,8 @@ class OpenAICompatRoutesMixin:
         return dict(request_id=self._chat_request_id(request), history_from_session=bool(provided_session_id),
                     run_owner_scope=self._run_idempotency_scope(request))
 
-    async def _implicit_chat_session(self, request: web.Request, session_id: str) -> tuple:
+    async def _implicit_chat_session(self, request: web.Request, session_id: str, *,
+                                     legacy_id: Optional[str] = None, user_key: Optional[str] = None) -> tuple:
         """A derived (header-less) id whose session was deleted names a new conversation with the
         same opening: the owning profile's store picks its generation (``implicit_api_session``).
         -> ``(session_id, None)`` or ``(session_id, error response)``, before either response starts:
@@ -1106,9 +1112,16 @@ class OpenAICompatRoutesMixin:
             return session_id, None  # admission refuses the unserved profile with its own verdict
         import sqlite3
         from persistence import STORE_FAILURES, AuthorityRefusal
+        request_id = self._chat_request_id(request)
+
+        def pick():
+            # Frank: *legacy_id* is the id this opening had before the caller's key joined it.
+            from gateway.session_api import frank_continues_legacy_chat
+            chosen = (legacy_id if legacy_id and frank_continues_legacy_chat(
+                authority.persistence, session_id, legacy_id, user_key) else session_id)
+            return implicit_api_session(authority.persistence, chosen, request_id)
         try:
-            return await asyncio.to_thread(implicit_api_session, authority.persistence, session_id,
-                                           self._chat_request_id(request)), None
+            return await asyncio.to_thread(pick), None
         except (AuthorityRefusal, sqlite3.Error, OSError, *STORE_FAILURES) as exc:
             from gateway.platforms.api_server import _openai_error
             from gateway.platforms.api_server_authority_runs import store_error_response

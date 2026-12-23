@@ -48,6 +48,20 @@ def implicit_api_session(store, session_id, request_id=None, *, persistence=None
     return _handle(store, persistence).runtime.first_generation(ApiGenerations(session_id), pinned=pinned).session_id
 
 
+def frank_continues_legacy_chat(store, keyed_id, legacy_id, user_key):
+    """Frank: whether a chat should stay on *legacy_id*, the id its opening had before the caller's
+    key joined it, instead of moving to *keyed_id*: only while *keyed_id* does not exist and the
+    legacy session belongs to *user_key*, by the key an earlier release stamped on it or by its
+    owner record. An unstamped legacy chat could be anyone's, so nobody continues it."""
+    from persistence.sqlite.conversation._store.local import FRANK_SESSION_OWNER_PREFIX
+    if not user_key or keyed_id == legacy_id or store.sessions.get(keyed_id) is not None:
+        return False
+    legacy = store.sessions.get(legacy_id)
+    if legacy is None:
+        return False
+    return legacy.session_key == user_key or store.state_meta.get(FRANK_SESSION_OWNER_PREFIX + legacy_id) == user_key
+
+
 def api_generation_id(session_id, generation):
     """Generation *generation* of an API session id ``implicit_api_session`` walks: the id itself,
     then ``api-<digest(id, n)>``."""
