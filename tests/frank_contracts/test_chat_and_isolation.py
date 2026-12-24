@@ -141,7 +141,7 @@ def test_transcript_is_saved_under_the_fingerprint_session_id(stack):
     stack.chat("camp-a", "admin", [{"role": "user", "content": first}, {"role": "assistant", "content": first[4:]},
                                    {"role": "user", "content": second}])
     # The user's key (frank_control's session_key, default web:1) is part of the seed.
-    sid = "api-" + hashlib.sha256(f"web:1\0{SYSTEM}\n{first}".encode()).hexdigest()[:16]
+    sid = "api-" + hashlib.sha256(f"web:1\n{SYSTEM}\n{first}".encode()).hexdigest()[:16]
     rows = stack.sql("frank-camp-a-admin", f"select role, content from messages where session_id = '{sid}' order by id")
     said = [str(c) for _, c in rows]
     assert any(first in c for c in said) and any(second in c for c in said), rows

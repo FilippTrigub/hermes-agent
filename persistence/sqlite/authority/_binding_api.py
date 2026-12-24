@@ -84,10 +84,15 @@ def bind_api(holder, *, epoch, session_id, route, storage_source, title, declare
             owner = conn.execute('SELECT value FROM state_meta WHERE key=?',
                                  (_DECLARED_PREFIX + legacy_key,)).fetchone()
             if owner is not None and owner[0] != session_id:
-                raise AuthorityRefusal('admission_conflict')
-            conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING',
-                         (_DECLARED_PREFIX + legacy_key, session_id))
-            receipt['declared_key'] = legacy_key
+                if declared_key:
+                    raise AuthorityRefusal('admission_conflict')
+                # Frank: a caller key names a user, who has many stamped sessions, not one
+                # conversation. The registry already names another of them, so this row is
+                # adopted onto its route without taking the key over (it would refuse it for good).
+            else:
+                conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO NOTHING',
+                             (_DECLARED_PREFIX + legacy_key, session_id))
+                receipt['declared_key'] = legacy_key
         existing = conn.execute("SELECT entry_json FROM gateway_routing WHERE scope='' AND session_key=?",
                                 (route,)).fetchone()
         held = json.loads(existing[0])['session_id'] if existing is not None else session_id

@@ -165,3 +165,53 @@ async def test_an_unstamped_chat_from_before_the_upgrade_is_not_continued_by_any
     owner.persistence.sessions.create(NewSession(session_id=legacy, source="api_server"))
     chosen, err = await api._implicit_chat_session(SimpleNamespace(headers={}), keyed, legacy_id=legacy, user_key="web:7")
     assert err is None and chosen == keyed
+
+
+def test_the_keyed_id_matches_production_exactly():
+    """Production (a5000218c00) seeds ``<key>\\n<system>\\n<first>``; a chat continued across the
+    upgrade must land on the id production gave it."""
+    import hashlib
+    from gateway.platforms.api_server import _derive_chat_session_id
+    expected = "api-" + hashlib.sha256(b"web:7\nsystem\nhello").hexdigest()[:16]
+    assert _derive_chat_session_id("system", "hello", None, user_key="web:7") == expected
+
+
+def test_every_stamped_chat_of_a_user_continues_after_the_upgrade(api, owner):
+    """Production stamps each API session with its user's key; one user has many. The declared-key
+    registry holds one session per key, which refused every chat but the first, for good."""
+    from persistence.conversation.sessions import NewSession
+    for sid in ("p1", "p2", "p3"):
+        owner.persistence.sessions.create(NewSession(session_id=sid, source="api_server", session_key="web:7"))
+    owner.persistence.sessions.create(NewSession(session_id="q1", source="api_server", session_key="web:8"))
+    for n, (sid, key) in enumerate((("p1", "web:7"), ("p2", "web:7"), ("p3", "web:7"), ("q1", "web:8"),
+                                    ("p2", "web:7"))):
+        admit_api_turn(api, session_id=sid, gateway_session_key=key, request_id=f"{sid}-{key}-{n}",
+                       user_message="again", conversation_history=[])
+        assert _owner_of(owner, sid) == key
+
+
+def test_another_users_stamped_chat_is_still_refused(api, owner):
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.errors import AuthorityRefusal
+    owner.persistence.sessions.create(NewSession(session_id="p1", source="api_server", session_key="web:7"))
+    with pytest.raises(AuthorityRefusal, match="admission_conflict"):
+        admit_api_turn(api, session_id="p1", gateway_session_key="web:8", user_message="x", conversation_history=[])
+
+
+@pytest.mark.asyncio
+async def test_two_stamped_chats_from_before_the_keyed_ids_both_continue(api, owner):
+    """Stamped by production between 3b6c817e669 and a5000218c00: user key, but the old id."""
+    from gateway.platforms.api_server import _derive_chat_session_id
+    from persistence.conversation.sessions import NewSession
+    request = SimpleNamespace(headers={})
+    for first in ("hello", "good morning"):
+        legacy = _derive_chat_session_id("system", first, None)
+        owner.persistence.sessions.create(NewSession(session_id=legacy, source="api_server", session_key="web:7"))
+    for n, first in enumerate(("hello", "good morning")):
+        legacy = _derive_chat_session_id("system", first, None)
+        keyed = _derive_chat_session_id("system", first, None, user_key="web:7")
+        chosen, err = await api._implicit_chat_session(request, keyed, legacy_id=legacy, user_key="web:7")
+        assert err is None and chosen == legacy
+        admit_api_turn(api, session_id=chosen, gateway_session_key="web:7", request_id=f"r{n}",
+                       user_message="again", conversation_history=[])
+        assert _owner_of(owner, legacy) == "web:7"

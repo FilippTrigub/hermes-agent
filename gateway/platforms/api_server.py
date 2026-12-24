@@ -854,12 +854,13 @@ def _derive_chat_session_id(system_prompt: Optional[str], first_user_message: st
     collide (#123989). Default/standalone ids are unchanged so live conversations survive, and
     the launch profile addressed through its own ``/p/<launch>/`` prefix keeps the un-prefixed id."""
     seed = f"{system_prompt or ''}\n{first_user_message}"
-    if profile and profile != "default" and not _names_launch_profile(profile):
-        seed = f"{profile}\0{seed}"
     if user_key:
         # Frank: the caller's X-Hermes-Session-Key (``web:<user id>``) is part of the identity, so two
         # users who open with the same words never share a session (their transcripts, their owner).
-        seed = f"{user_key}\0{seed}"
+        # Exactly production's seed (a5000218c00), so a chat continued across the upgrade keeps its id.
+        seed = f"{user_key}\n{seed}"
+    if profile and profile != "default" and not _names_launch_profile(profile):
+        seed = f"{profile}\0{seed}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:16]
     return f"api-{digest}"
 
