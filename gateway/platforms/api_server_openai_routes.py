@@ -72,12 +72,14 @@ def _result_flags(result: Any) -> tuple:
 
 
 def _is_hermes_copy(result: Any) -> bool:
-    """Frank: whether an incomplete turn's ``final_response`` is Hermes's own copy, not model text.
-    Hermes's partial and failed results mirror their copy into ``error``, carry a failure verdict
-    (``failure_reason``) or mark a deferred compression; a model's partial text has none of these."""
+    """Frank: whether a turn's ``final_response`` is Hermes's own text, not the model's. The one rule both
+    chat routes apply to it (streaming only when nothing streamed). Hermes's own fallbacks are flagged
+    (``hermes_copy``), its partial and failed results mirror their copy into ``error``, carry a failure
+    verdict (``failure_reason``), mark a deferred compression or an interrupt; model text has none."""
     if not isinstance(result, dict) or not result.get("final_response"):
         return False
-    if result.get("failed") or result.get("compression_deferred"):
+    if result.get("hermes_copy") or result.get("failed") or result.get("compression_deferred") \
+            or result.get("interrupted"):
         return True
     if result.get("final_response") == result.get("error"):
         return True
@@ -1278,8 +1280,7 @@ class OpenAICompatRoutesMixin:
             # content) can return a final_response without firing any content delta; emit it
             # once so the client does not see an empty stream (#31449). Mirrors
             # _ResponsesStream.collect_result for /v1/responses.
-            if not content_sent and isinstance(result, dict) and (
-                    agent_error is not None or is_failed or (not completed and not budget_exhausted)):
+            if not content_sent and isinstance(result, dict) and (agent_error is not None or _is_hermes_copy(result)):
                 # Frank: model text arrives as it streams. An incomplete turn that streamed none has only
                 # Hermes's own copy in final_response ("retry", "raise max_tokens", ...), not an answer;
                 # a client shows every content delta as the assistant's words. Logged; the finish chunk

@@ -2201,6 +2201,9 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
 
     summary_api_request_id = f"iteration-summary:{uuid.uuid4()}"
     summary_call_outcome = "failed"
+    # Frank: the text below is Hermes's own unless the model writes the summary; turn_finalizer
+    # marks such a result ``hermes_copy`` so the API server never sends it as the answer.
+    agent._runtime_copy_text = None
 
     # Shared constant so compaction recognizers can identify this runtime nudge by its stable
     # content after SessionDB projection strips metadata flags.
@@ -2241,6 +2244,8 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
         from agent import relay_llm
         relay_llm.complete_logical_call(summary_api_request_id, outcome=summary_call_outcome)
 
+    if summary_call_outcome != "success":
+        agent._runtime_copy_text = final_response
     return final_response
 
 

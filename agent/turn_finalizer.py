@@ -881,6 +881,9 @@ def finalize_turn(
         # The final is byte-for-byte a response this turn already delivered (no footer or
         # explanation appended since): it carries no new text for the client to paint.
         "response_reused": bool(final_response) and final_response == getattr(agent, "_reused_response_text", None),
+        # Frank: the final is Hermes's own fallback text (the budget summary call gave nothing),
+        # not the model's: a client must not show it as the assistant's answer.
+        "hermes_copy": bool(final_response) and final_response == getattr(agent, "_runtime_copy_text", None),
         "model": agent.model,
         # requested_model / served_model: proxy-reported deployment or Hermes' own fallback route.
         **result_model_fields(agent),

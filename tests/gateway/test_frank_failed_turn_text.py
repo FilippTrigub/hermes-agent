@@ -153,3 +153,51 @@ def test_partial_model_text_still_arrives_without_streaming():
     result = {"final_response": "the model's half answer", "completed": False, "partial": True,
               "error": "connection dropped"}
     assert _answer_text(result, "cmpl-1") == "the model's half answer"
+
+
+# -- budget-exhausted copy and one rule for both routes ---------------------------------------------
+
+def _summary_agent(monkeypatch, attempt):
+    from types import SimpleNamespace
+    from agent import chat_completion_helpers as helpers
+    monkeypatch.setattr(helpers, "_chat_summary_attempt", lambda agent, msgs, rid: attempt)
+    monkeypatch.setattr(helpers, "_iteration_summary_api_messages", lambda agent, msgs: msgs)
+    return SimpleNamespace(api_mode="chat_completions", max_iterations=90, suppress_status_output=True,
+                           _safe_print=lambda *a, **k: None)
+
+
+@pytest.mark.parametrize("attempt", [lambda n: "", lambda n: (_ for _ in ()).throw(RuntimeError("down"))],
+                         ids=["empty-summary", "summary-call-fails"])
+def test_the_budget_copy_is_flagged_where_it_is_written(monkeypatch, attempt):
+    from agent.chat_completion_helpers import handle_max_iterations
+    agent = _summary_agent(monkeypatch, attempt)
+    text = handle_max_iterations(agent, [], 90)
+    assert text and agent._runtime_copy_text == text
+
+
+def test_a_real_budget_summary_is_not_flagged(monkeypatch):
+    from agent.chat_completion_helpers import handle_max_iterations
+    agent = _summary_agent(monkeypatch, lambda n: "Here is where I got to.")
+    assert handle_max_iterations(agent, [], 90) == "Here is where I got to."
+    assert agent._runtime_copy_text is None
+
+
+BUDGET_COPY = {"final_response": "I reached the iteration limit and couldn't generate a summary.",
+               "completed": False, "turn_exit_reason": "max_iterations_reached(90/90)", "hermes_copy": True}
+BUDGET_SUMMARY = {"final_response": "Here is where I got to.", "completed": False,
+                  "turn_exit_reason": "max_iterations_reached(90/90)"}
+INTERRUPTED = {"final_response": "Operation interrupted: waiting for model response (3.1s elapsed).",
+               "completed": True, "interrupted": True}
+
+
+@pytest.mark.parametrize("result", [BUDGET_COPY, INTERRUPTED], ids=["budget-copy", "interrupt-notice"])
+def test_hermes_text_is_withheld_alike_in_both_routes(result):
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    assert _stream_with_deltas([], dict(result)) == ""
+    assert _answer_text(dict(result), "cmpl-1") == ""
+
+
+def test_a_real_budget_summary_arrives_in_both_routes():
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    assert _stream_with_deltas([], dict(BUDGET_SUMMARY)) == "Here is where I got to."
+    assert _answer_text(dict(BUDGET_SUMMARY), "cmpl-1") == "Here is where I got to."
