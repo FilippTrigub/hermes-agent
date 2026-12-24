@@ -454,6 +454,11 @@ async def chat(payload: ChatRequest, request: Request):
     _check_auth(request)
     slug = _validate_slug(payload.campaign_slug)
     name = _profile_name(slug, payload.role)
+    # The key names whose chat this is, whose sessions search may read and which user frank-ingest
+    # attributes a campaign tool call to: only a signed-in user's ``web:<user id>`` passes.
+    from gateway.session_context import FRANK_USER_KEY_RE
+    if not FRANK_USER_KEY_RE.fullmatch(payload.session_key):
+        raise HTTPException(status_code=400, detail="invalid session_key")
 
     from hermes_cli import profiles as profiles_mod
 

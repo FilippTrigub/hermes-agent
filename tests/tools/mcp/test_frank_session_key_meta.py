@@ -83,3 +83,10 @@ async def test_the_key_sits_beside_the_progress_token():
     await _call_tool_racing_stdio_death(SimpleNamespace(session=Session()), "frank-ingest", "t", {},
                                         progress, meta={META_KEY: "web:3"})
     assert sent["meta"] == {META_KEY: "web:3"} and sent["progress_callback"] is progress
+
+
+@pytest.mark.parametrize("key", ["cli:7", "web:0", "web:007", "web:abc", "web:7 ", "agent:main:api_server:dm:s1"])
+def test_a_key_not_shaped_like_a_signed_in_user_is_never_sent(hermes_home, key):
+    with RunningFakeHttpMcpServer() as srv:
+        _call(hermes_home, srv, "frank-ingest", key)
+    assert all(META_KEY not in (m or {}) for m in srv.faults.tool_call_metas)

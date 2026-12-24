@@ -67,7 +67,16 @@ def test_profile_without_api_server_settings_is_409(stack):
         stack.sh("rmdir /opt/data/profiles/frank-broken-admin", check=False)
 
 
-@pytest.mark.contract("PROV-1", "PORT-1")
+@pytest.mark.contract("API-7")
+@pytest.mark.parametrize("key", ["", "web:0", "cli:7", "web:7 ", "web:abc", "agent:main:api_server:dm:x"])
+def test_a_session_key_that_is_not_a_signed_in_user_is_400(stack, key):
+    stack.clear_log()
+    reply = stack.chat("camp-a", "volunteer", "SAY:no", session_key=key)
+    assert reply.status == 400 and "invalid session_key" in reply.raw
+    assert stack.model_calls("SAY:no") == []
+
+
+
 def test_provision_response_and_ports(fresh_stack):
     result = fresh_stack.provision("11111111-1111-4111-8111-111111111111")
     assert result["ok"] is True and result["campaign_id"] == "11111111-1111-4111-8111-111111111111"

@@ -520,9 +520,9 @@ def _session_key_meta(server_name: str) -> Optional[dict]:
     thread: the MCP loop that sends the request does not see the turn's context variables."""
     if server_name != _SESSION_KEY_META_SERVER:
         return None
-    from gateway.session_context import bound_user_key  # health: allow PLC0415 -- tools must not import gateway at module load
+    from gateway.session_context import FRANK_USER_KEY_RE, bound_user_key  # health: allow PLC0415 -- tools must not import gateway at module load
     key = bound_user_key()
-    return {_SESSION_KEY_META_KEY: key} if key else None
+    return {_SESSION_KEY_META_KEY: key} if key and FRANK_USER_KEY_RE.fullmatch(key) else None
 
 
 async def _call_tool_racing_stdio_death(server, server_name: str, tool_name: str, args: dict, progress_callback=None,

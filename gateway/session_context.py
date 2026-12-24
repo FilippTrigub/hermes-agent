@@ -6,6 +6,7 @@ other's routing ids.  ``get_session_env`` is a drop-in for ``os.getenv``.
 """
 
 import os
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Iterator
@@ -163,6 +164,10 @@ def scoped_session_key(session_key: str) -> Iterator[None]:
         yield
     finally:
         _SESSION_KEY.reset(token)
+
+
+# Frank: the only shape of a signed-in user's key (frank-ingest's ``web:<user id>``).
+FRANK_USER_KEY_RE = re.compile(r"web:[1-9][0-9]{0,18}")
 
 
 def bound_user_key() -> str:

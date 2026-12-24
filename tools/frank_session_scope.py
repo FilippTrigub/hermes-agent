@@ -29,7 +29,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -38,7 +37,7 @@ from hermes_constants import get_hermes_home
 from persistence.sqlite.conversation._store.local import FRANK_SESSION_OWNER_PREFIX
 from tools.builtin.files.profile_confinement import FRANK_PROFILE_RE
 
-USER_KEY_RE = re.compile(r"^web:[1-9][0-9]{0,18}$")
+USER_KEY_RE = session_context.FRANK_USER_KEY_RE
 
 # Recent-session candidates to page through when browsing for the user's own sessions.
 _BROWSE_CANDIDATES = 2000
@@ -72,7 +71,7 @@ def frank_profile_name() -> Optional[str]:
 def bound_user_key() -> str:
     """The signed-in user's key bound to this request, or "" when none valid is bound."""
     key = session_context.bound_user_key()
-    return key if isinstance(key, str) and USER_KEY_RE.match(key) else ""
+    return key if isinstance(key, str) and USER_KEY_RE.fullmatch(key) else ""
 
 
 def scope_request(own_profile: str, profile: Optional[str], session_id: Optional[str]):
