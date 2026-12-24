@@ -1,0 +1,72 @@
+"""/frank/provision and refresh verify a profile's tool lists before its gateway runs.
+
+Container start already parks a profile whose lists cannot be applied (profile_policy.main);
+provisioning and refresh start or keep a gateway, so they run the same verification first.
+"""
+import json
+
+import hermes_yaml as yaml
+import pytest
+from fastapi.testclient import TestClient
+
+SECRET = "s" * 64
+
+
+@pytest.fixture
+def frank(monkeypatch, tmp_path):
+    monkeypatch.setenv("FRANK_PROVISION_SECRET", SECRET)
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    from frank_control import app as app_mod
+    started, stopped = [], []
+    monkeypatch.setattr(app_mod, "_start_gateway", started.append)
+    monkeypatch.setattr(app_mod, "_stop_gateway", stopped.append)
+
+    async def no_wait(ports):
+        return None
+    monkeypatch.setattr(app_mod, "_wait_until_listening", no_wait)
+    return TestClient(app_mod.app), started, stopped, tmp_path
+
+
+def _provision(client, **extra):
+    return client.post("/frank/provision", headers={"Authorization": f"Bearer {SECRET}"}, json={
+        "campaign_id": "c1", "campaign_slug": "camp-a", "mcp_url": "https://app.example.invalid/api/mcp",
+        "mcp_api_key": "k", **extra})
+
+
+def _parked(home, name):
+    return (home / "profiles" / name / "gateway.parked").exists()
+
+
+def test_a_valid_new_campaign_starts_both_gateways(frank):
+    client, started, _, home = frank
+    response = _provision(client)
+    assert response.status_code == 200, response.text
+    assert started == ["frank-camp-a-admin", "frank-camp-a-volunteer"]
+    assert not _parked(home, "frank-camp-a-admin")
+
+
+def test_a_new_profile_whose_lists_fail_verification_is_not_started(frank, monkeypatch):
+    client, started, _, home = frank
+    from frank_control import profile_policy
+
+    def refuse(profile_dir):
+        raise profile_policy.ToolListError("mcp_servers must name only frank-ingest, found: frank-ingest, other")
+    monkeypatch.setattr(profile_policy, "verify_tool_lists", refuse)
+    response = _provision(client)
+    assert response.status_code == 500 and "tool lists" in response.json()["detail"]
+    assert started == []
+    assert _parked(home, "frank-camp-a-admin")
+
+
+def test_a_refresh_that_leaves_invalid_lists_parks_and_stops_the_gateway(frank):
+    client, started, stopped, home = frank
+    assert _provision(client).status_code == 200
+    config = home / "profiles" / "frank-camp-a-volunteer" / "config.yaml"
+    cfg = yaml.safe_load(config.read_text())
+    cfg["mcp_servers"]["other"] = {"url": "https://other.example.invalid/mcp"}
+    config.write_text(yaml.safe_dump(cfg))
+    response = _provision(client, refresh=True)
+    assert response.status_code == 500
+    assert _parked(home, "frank-camp-a-volunteer") and stopped == ["frank-camp-a-volunteer"]
+    assert json.loads((home / "profiles" / "frank-camp-a-volunteer" / "gateway_state.json").read_text())[
+        "desired_state"] == "stopped"

@@ -26,7 +26,9 @@ def test_a_v0_18_profile_gets_every_setting_and_keeps_its_own(tmp_path):
     assert cfg["tools"]["tool_search"]["enabled"] == "off"
     assert cfg["agent"]["auto_recovery_cycles"] == 0 and cfg["agent"]["max_turns"] == 90
     assert cfg["auxiliary"]["title_generation"]["enabled"] is False
-    assert cfg["model"] == {"default": "pinned"} and cfg["mcp_servers"] == {"frank-ingest": {"url": "u"}}
+    assert cfg["model"] == {"default": "pinned"} and cfg["mcp_servers"]["frank-ingest"]["url"] == "u"
+    # The campaign allowlist is this release's role list, resources and prompts off.
+    assert cfg["mcp_servers"]["frank-ingest"]["tools"] == {"include": ADMIN_TOOLS, "resources": False, "prompts": False}
     assert "# operator note" in (profile / "config.yaml").read_text()
 
 
@@ -130,13 +132,39 @@ def test_an_unreadable_config_does_not_start(home):
     assert _blocked(profile)
 
 
-@pytest.mark.parametrize("include", [None, [], ["get_my_lists", "run_pipeline"], ["query_voters"]])
-def test_a_campaign_tool_list_that_is_missing_or_names_a_tool_the_role_lacks_does_not_start(home, include):
+@pytest.mark.parametrize("include", [None, [], ["get_my_lists", "run_pipeline"], ["query_voters"],
+                                     ["get_my_lists"]])
+def test_the_campaign_tool_list_is_put_back_to_this_releases_and_the_assistant_starts(home, include):
+    """A release that adds or drops a campaign tool re-applies the list instead of parking everyone."""
     profile = _valid(home, include=include or [])
     if include is None:
         cfg = _config(profile)
         del cfg["mcp_servers"]["frank-ingest"]["tools"]
         (profile / "config.yaml").write_text(yaml.safe_dump(cfg))
+    assert main() == 0
+    assert not _blocked(profile)
+    tools = _config(profile)["mcp_servers"]["frank-ingest"]["tools"]
+    assert tools["include"] == VOLUNTEER_TOOLS
+    assert tools["resources"] is False and tools["prompts"] is False
+
+
+def _edit(profile, change):
+    cfg = _config(profile)
+    change(cfg)
+    (profile / "config.yaml").write_text(yaml.safe_dump(cfg))
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda c: c["mcp_servers"].pop("frank-ingest"), id="no-frank-ingest-entry"),
+    pytest.param(lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}), id="extra-server"),
+    pytest.param(lambda c: c["mcp_servers"]["frank-ingest"].setdefault("tools", {}).update({"resources": True}), id="resources-on"),
+    pytest.param(lambda c: c["mcp_servers"]["frank-ingest"].setdefault("tools", {}).update({"prompts": True}), id="prompts-on"),
+    pytest.param(lambda c: c["mcp_servers"]["frank-ingest"].update({"events": True}), id="events-on"),
+    pytest.param(lambda c: c.update({"plugins": {"enabled": ["spotify"]}}), id="plugin-enabled"),
+])
+def test_a_tool_source_beyond_the_campaign_tools_does_not_start(home, change):
+    profile = _valid(home)
+    _edit(profile, change)
     assert main() == 1
     assert _blocked(profile)
 

@@ -78,6 +78,7 @@ def test_brings_the_tool_allowlist_up_to_date(tmp_path):
 
 def test_a_volunteer_profile_gets_the_volunteer_list(tmp_path):
     profile = _make_profile(tmp_path, with_toolsets=True)
+    profile = profile.rename(profile.with_name("frank-abc-volunteer"))  # the policy reads the role from the name
 
     _refresh_profile(profile, "volunteer", "acme-2026")
 

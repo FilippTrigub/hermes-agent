@@ -344,6 +344,27 @@ def _start_gateway(profile_name: str) -> None:
     )
 
 
+def _stop_gateway(profile_name: str) -> None:
+    cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "stop"]
+    subprocess.run(cmd, check=False, env={**os.environ, "HERMES_NONINTERACTIVE": "1"}, timeout=60)
+
+
+def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
+    """The container-start check, before a gateway runs on these lists (SEC-5): a profile whose tool
+    lists fail it is parked (and its running gateway stopped) and the request answers 500."""
+    from frank_control import profile_policy
+
+    try:
+        profile_policy.verify_tool_lists(profile_dir)
+    except Exception as exc:
+        logger.error("profile %s: tool lists not applied, its gateway will not run: %s", profile_dir.name, exc)
+        profile_policy.block_profile(profile_dir, str(exc))
+        if running:
+            _stop_gateway(profile_dir.name)
+        raise HTTPException(status_code=500,
+                            detail=f"profile {profile_dir.name}: tool lists could not be applied") from exc
+
+
 # A v1 gateway takes 10 to 20 s to listen on the VM's two cores.
 _GATEWAY_LISTEN_TIMEOUT_S = 60.0
 
@@ -398,6 +419,7 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
         if profiles_mod.profile_exists(name):
             if body.refresh:
                 _refresh_profile(profiles_mod.get_profile_dir(name), role, slug)
+                _verify_or_block(profiles_mod.get_profile_dir(name), running=True)
                 created[role] = {"name": name, "already_existed": True, "refreshed": True}
             else:
                 created[role] = {"name": name, "already_existed": True}
@@ -420,6 +442,7 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
             path, mcp_url=body.mcp_url, mcp_api_key=body.mcp_api_key, tools_include=tools
         )
         apply_profile_policy(path)
+        _verify_or_block(path, running=False)
         port = _allocate_port()
         _write_env(path, {
             "API_SERVER_HOST": "127.0.0.1",

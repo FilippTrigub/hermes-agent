@@ -85,6 +85,9 @@ FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search", "file_read"]
 # Upstream's own way to decline `connections`: the migration skips a profile that disables it.
 DISABLED_TOOLSETS = ["connections"]
 
+# The one MCP server a frank profile may use: frank-ingest, with only its role's campaign tools.
+MCP_SERVER = "frank-ingest"
+
 # One pattern for "a frank profile": the profiles this policy manages are exactly the ones whose file
 # tools are confined to their own folder.
 _FRANK_PROFILE_RE = FRANK_PROFILE_RE
@@ -97,6 +100,28 @@ def _lookup(config: Any, dotted: str) -> Any:
             return _ABSENT
         config = config[part]
     return config
+
+
+def role_tools(profile_dir: Path) -> list[str]:
+    """This release's campaign tools for the profile's role (frank_control/app.py)."""
+    from frank_control.app import ADMIN_TOOLS, VOLUNTEER_TOOLS
+    return list(ADMIN_TOOLS if profile_dir.name.endswith("-admin") else VOLUNTEER_TOOLS)
+
+
+def _campaign_tool_updates(profile_dir: Path, config: Any) -> dict[str, Any]:
+    """The frank-ingest MCP allowlist re-applied from this release's role list, so a release that adds
+    or drops a campaign tool brings every existing profile along instead of failing verification;
+    resources and prompts off where unset (MCP turns them on by default). Nothing without an entry."""
+    server = _lookup(config, f"mcp_servers.{MCP_SERVER}")
+    if not isinstance(server, dict):
+        return {}
+    updates: dict[str, Any] = {}
+    if _lookup(config, f"mcp_servers.{MCP_SERVER}.tools.include") != role_tools(profile_dir):
+        updates[f"mcp_servers.{MCP_SERVER}.tools.include"] = role_tools(profile_dir)
+    for family in ("resources", "prompts"):
+        if _lookup(config, f"mcp_servers.{MCP_SERVER}.tools.{family}") is _ABSENT:
+            updates[f"mcp_servers.{MCP_SERVER}.tools.{family}"] = False
+    return updates
 
 
 def apply_profile_policy(profile_dir: Path) -> dict[str, Any]:
@@ -118,6 +143,7 @@ def apply_profile_policy(profile_dir: Path) -> dict[str, Any]:
     disabled = list(disabled) if isinstance(disabled, list) else []
     if not set(DISABLED_TOOLSETS) <= set(disabled):
         updates["agent.disabled_toolsets"] = [*disabled, *(t for t in DISABLED_TOOLSETS if t not in disabled)]
+    updates.update(_campaign_tool_updates(profile_dir, config))
     if updates:
         write_config_keys(config_path, updates)
     # It holds the model key and the campaign's MCP key. v1 leaves the mode to the umask in containers.
@@ -134,8 +160,8 @@ class ToolListError(Exception):
 def verify_tool_lists(profile_dir: Path) -> None:
     """Raise ``ToolListError`` unless the profile's tool lists are exactly what a frank assistant may
     run with: the toolset allowlist, every name in it a toolset this Hermes knows, ``connections``
-    declined, and a frank-ingest MCP allowlist naming only campaign tools of the profile's role."""
-    from frank_control.app import ADMIN_TOOLS, VOLUNTEER_TOOLS
+    declined, frank-ingest the only MCP server, its allowlist naming only campaign tools of the
+    profile's role, its resources, prompts and events off, and no plugin enabled."""
     from hermes_cli.config import read_user_config_raw
     from tools.toolsets import validate_toolset
 
@@ -151,13 +177,24 @@ def verify_tool_lists(profile_dir: Path) -> None:
     disabled = _lookup(config, "agent.disabled_toolsets")
     if not isinstance(disabled, list) or not set(DISABLED_TOOLSETS) <= set(disabled):
         raise ToolListError(f"agent.disabled_toolsets does not decline {', '.join(DISABLED_TOOLSETS)}")
-    include = _lookup(config, "mcp_servers.frank-ingest.tools.include")
+    servers = _lookup(config, "mcp_servers")
+    if not isinstance(servers, dict) or set(servers) != {MCP_SERVER}:
+        found = sorted(servers) if isinstance(servers, dict) else []
+        raise ToolListError(f"mcp_servers must name only {MCP_SERVER}, found: {', '.join(found) or 'none'}")
+    include = _lookup(config, f"mcp_servers.{MCP_SERVER}.tools.include")
     if not isinstance(include, list) or not include:
-        raise ToolListError("mcp_servers.frank-ingest.tools.include is missing or empty")
-    role_tools = ADMIN_TOOLS if profile_dir.name.endswith("-admin") else VOLUNTEER_TOOLS
-    foreign = [name for name in include if name not in role_tools]
+        raise ToolListError(f"mcp_servers.{MCP_SERVER}.tools.include is missing or empty")
+    foreign = [name for name in include if name not in role_tools(profile_dir)]
     if foreign:
-        raise ToolListError(f"mcp_servers.frank-ingest.tools.include names tools this role lacks: {', '.join(map(str, foreign))}")
+        raise ToolListError(f"mcp_servers.{MCP_SERVER}.tools.include names tools this role lacks: {', '.join(map(str, foreign))}")
+    for family in ("resources", "prompts"):
+        if _lookup(config, f"mcp_servers.{MCP_SERVER}.tools.{family}") is not False:
+            raise ToolListError(f"mcp_servers.{MCP_SERVER}.tools.{family} is not false")
+    if _lookup(config, f"mcp_servers.{MCP_SERVER}.events") not in (_ABSENT, False, None):
+        raise ToolListError(f"mcp_servers.{MCP_SERVER}.events is on")
+    plugins = _lookup(config, "plugins.enabled")
+    if plugins not in (_ABSENT, None, []):
+        raise ToolListError(f"plugins.enabled names plugins, which can add tools: {plugins!r}")
 
 
 # Upstream's own operator stop: a ``gateway.parked`` marker keeps the host multiplexer off the profile

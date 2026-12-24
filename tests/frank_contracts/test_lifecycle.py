@@ -122,22 +122,41 @@ def test_campaign_tools_stay_offered_long_after_boot(ready):
 
 @pytest.mark.contract("SEC-5")
 def test_an_assistant_whose_tool_lists_cannot_be_applied_does_not_start(ready):
-    """A campaign allowlist naming a tool the role lacks: that assistant stays down, the other runs."""
+    """A second MCP server, a tool source beyond the campaign tools: that assistant stays down."""
+    name = "frank-camp-a-volunteer"
+
+    def edit(change):
+        ready.py(f"import yaml; p='/opt/data/profiles/{name}/config.yaml'; c=yaml.safe_load(open(p))\n"
+                 f"{change}\nopen(p,'w').write(yaml.safe_dump(c))")
+        ready.sh(f"chown hermes:hermes /opt/data/profiles/{name}/config.yaml")
+    edit("c['mcp_servers']['other'] = {'url': 'http://app.frank.test:9000/api/mcp'}")
+    ready.restart()
+    assert ready.chat_when_ready("camp-a", "admin", "SAY:admin up", timeout=120).text == "admin up"
+    assert "tool lists not applied" in docker("logs", ready.name)
+    assert "mcp_servers must name only frank-ingest" in ready.sh(f"cat /opt/data/profiles/{name}/gateway.parked")
+    import time
+    time.sleep(20)
+    assert gateway_pid(ready, "volunteer") is None
+    assert ready.chat("camp-a", "volunteer", "SAY:should not answer").text == ""
+    # A refresh cannot make these lists valid: it answers 500 and the assistant stays parked.
+    from harness import http, SECRET, MCP_URL
+    status, _ = http("POST", ready.url + "/frank/provision", {"campaign_id": "camp-a", "campaign_slug": "camp-a",
+                     "mcp_url": MCP_URL, "mcp_api_key": "mcpkey-camp-a", "refresh": True}, SECRET)
+    assert status == 500
+    # Fixed by hand, it starts again at the next container start.
+    edit("c['mcp_servers'].pop('other')")
+    ready.restart()
+    assert ready.chat_when_ready("camp-a", "volunteer", "SAY:volunteer up", timeout=180).text == "volunteer up"
+
+
+@pytest.mark.contract("SEC-5")
+def test_a_release_that_changes_a_roles_campaign_tools_re_applies_them(ready):
+    """Not parked: the current release's list is written back before the lists are verified."""
     name = "frank-camp-a-volunteer"
     ready.py(f"import yaml; p='/opt/data/profiles/{name}/config.yaml'; c=yaml.safe_load(open(p))\n"
              "c['mcp_servers']['frank-ingest']['tools']['include'].append('distribute_lists')\n"
              "open(p,'w').write(yaml.safe_dump(c))")
     ready.sh(f"chown hermes:hermes /opt/data/profiles/{name}/config.yaml")
     ready.restart()
-    assert ready.chat_when_ready("camp-a", "admin", "SAY:admin up", timeout=120).text == "admin up"
-    assert "tool lists not applied" in docker("logs", ready.name)
-    assert "names tools this role lacks: distribute_lists" in ready.sh(f"cat /opt/data/profiles/{name}/gateway.parked")
-    import time
-    time.sleep(20)
-    assert gateway_pid(ready, "volunteer") is None
-    reply = ready.chat("camp-a", "volunteer", "SAY:should not answer")
-    assert reply.text == ""
-    # Fixed by a refresh plus a restart, it starts again.
-    ready.provision("camp-a", refresh=True)
-    ready.restart()
     assert ready.chat_when_ready("camp-a", "volunteer", "SAY:volunteer up", timeout=180).text == "volunteer up"
+    assert "distribute_lists" not in str(ready.config(name)["mcp_servers"]["frank-ingest"]["tools"]["include"])
