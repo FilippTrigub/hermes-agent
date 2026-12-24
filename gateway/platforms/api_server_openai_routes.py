@@ -71,6 +71,29 @@ def _result_flags(result: Any) -> tuple:
             bool(result.get("failed")), result.get("error"))
 
 
+def _is_hermes_copy(result: Any) -> bool:
+    """Frank: whether an incomplete turn's ``final_response`` is Hermes's own copy, not model text.
+    Hermes's partial and failed results mirror their copy into ``error``, carry a failure verdict
+    (``failure_reason``) or mark a deferred compression; a model's partial text has none of these."""
+    if not isinstance(result, dict) or not result.get("final_response"):
+        return False
+    if result.get("failed") or result.get("compression_deferred"):
+        return True
+    if result.get("final_response") == result.get("error"):
+        return True
+    completed = bool(result.get("completed", True)) and not result.get("interrupted")
+    return not completed and bool(result.get("failure_reason")) and not _budget_exhausted(result)
+
+
+def _answer_text(result: Any, completion_id: str) -> str:
+    """Frank: the non-streaming answer text: ``final_response`` unless it is Hermes's own copy (CHAT-7),
+    which is logged instead."""
+    if _is_hermes_copy(result):
+        _log_withheld_failure_text(completion_id, result.get("final_response"))
+        return ""
+    return result.get("final_response") or "" if isinstance(result, dict) else ""
+
+
 def _log_withheld_failure_text(completion_id: str, text: Any) -> None:
     """Frank: log the text a failed turn would have sent as its answer (CHAT-7)."""
     if text:
@@ -1046,16 +1069,12 @@ class OpenAICompatRoutesMixin:
             return err
         result, usage = outcome
         presentation_muted = result.get("_notification_presentation_suppressed") is True
-        final_response = _resolve_media_to_data_urls(result.get("final_response") or "")
+        final_response = _resolve_media_to_data_urls(_answer_text(result, completion_id))  # Frank: CHAT-7
         completed, is_partial, is_failed, err_msg = _result_flags(result)
         if err_msg:
             err_msg = _redact_api_error_text(err_msg)
         budget_exhausted = _budget_exhausted(result)
         finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, budget_exhausted=budget_exhausted)
-        if is_failed and final_response:
-            # Frank: a failed turn's final_response is Hermes's failure copy, not an answer (see SSE path).
-            _log_withheld_failure_text(completion_id, final_response)
-            final_response = ""
         # Same #13437 identity contract as the SSE path: an explicit-header client is echoed
         # the stable id it sent; a fingerprint-derived (header-less) turn keeps reporting the
         # id the agent actually resolved, so headerless clients still learn where the turn went.
@@ -1259,10 +1278,12 @@ class OpenAICompatRoutesMixin:
             # content) can return a final_response without firing any content delta; emit it
             # once so the client does not see an empty stream (#31449). Mirrors
             # _ResponsesStream.collect_result for /v1/responses.
-            if not content_sent and (is_failed or agent_error is not None) and isinstance(result, dict):
-                # Frank: a failed turn's final_response is Hermes's failure copy, not an answer; a client
-                # shows every content delta as the assistant's words. The finish chunk carries the error.
-                # Partial model text (``partial`` without ``failed``) is the model's own and still arrives.
+            if not content_sent and isinstance(result, dict) and (
+                    agent_error is not None or is_failed or (not completed and not budget_exhausted)):
+                # Frank: model text arrives as it streams. An incomplete turn that streamed none has only
+                # Hermes's own copy in final_response ("retry", "raise max_tokens", ...), not an answer;
+                # a client shows every content delta as the assistant's words. Logged; the finish chunk
+                # carries the error.
                 _log_withheld_failure_text(completion_id, result.get("final_response"))
             elif not content_sent and not presentation_muted and isinstance(result, dict):
                 fallback_text = _resolve_media_to_data_urls(result.get("final_response") or "")

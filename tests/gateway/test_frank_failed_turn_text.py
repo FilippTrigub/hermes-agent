@@ -53,17 +53,103 @@ def test_a_failed_turns_copy_is_not_sent_as_the_answer(caplog):
 
 
 def test_an_answer_cut_short_by_length_still_arrives():
-    text, finish = _stream({"final_response": "half an answer", "completed": False, "partial": True,
-                            "error": "Response truncated by the provider"})
-    assert text == "half an answer" and finish == "length"
+    result = {"final_response": "half an answer", "completed": False, "partial": True,
+              "error": "Response truncated by the provider"}
+    assert _stream_with_deltas(["half ", "an answer"], result) == "half an answer"
 
 
 def test_a_normal_answer_without_deltas_still_arrives():
     assert _stream({"final_response": "the answer", "completed": True}) == ("the answer", "stop")
 
 
-def test_model_text_of_a_turn_cut_short_by_an_error_still_arrives():
-    """Only a failed turn's copy is withheld; partial model text is the model's own words."""
-    text, finish = _stream({"final_response": "the model's half answer", "completed": False, "partial": True,
-                            "failed": False, "error": "connection dropped"})
-    assert text == "the model's half answer" and finish == "error"
+def test_model_text_of_a_turn_cut_short_by_an_error_arrives_as_it_streamed():
+    """Model text streams as deltas; only an incomplete turn's final_response is held back."""
+    result = {"final_response": "the model's half answer", "completed": False, "partial": True,
+              "failed": False, "error": "connection dropped"}
+    assert _stream_with_deltas(["the model's ", "half answer"], result) == "the model's half answer"
+
+
+# -- Hermes's own copy on a partial (not failed) turn, from the real result builders ----------------
+
+def _stream_with_deltas(deltas, result):
+    from aiohttp import web
+    from gateway.platforms.api_server import ThreadSafeAsyncQueue
+    adapter, written = _adapter(), []
+
+    async def agent():
+        return result, {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}
+
+    async def run():
+        stream_q = ThreadSafeAsyncQueue()
+        for d in deltas:
+            stream_q.put_nowait(d)
+        stream_q.put_nowait(None)
+        task = asyncio.ensure_future(agent())
+        resp = AsyncMock(spec=web.StreamResponse)
+        resp.write = AsyncMock(side_effect=lambda data: written.append(data))
+        resp.prepare = AsyncMock()
+        req = MagicMock()
+        req.headers = {}
+        with patch("gateway.platforms.api_server.web.StreamResponse", return_value=resp):
+            await adapter._write_sse_chat_completion(req, "cmpl-1", "m", 1, stream_q, task)
+    asyncio.run(run())
+    frames = [json.loads(line[6:]) for frame in written for line in frame.decode().splitlines()
+              if line.startswith("data: {")]
+    return "".join(f["choices"][0]["delta"].get("content") or "" for f in frames)
+
+
+def _invalid_tool_call_result():
+    from types import SimpleNamespace
+    from agent.turn_tool_validation import _partial_exit
+    agent = SimpleNamespace(_persist_session=lambda *a: None)
+    return _partial_exit(agent, [], [], 3, "Model generated invalid tool call: frobnicate")
+
+
+def _truncated_tool_args_result():
+    from types import SimpleNamespace
+    from agent.turn_failure_copy import site_copy
+    from agent.turn_tool_validation import _partial_exit
+    return _partial_exit(SimpleNamespace(_persist_session=lambda *a: None), [], [], 3, site_copy("truncated"))
+
+
+def _compression_deferred_result():
+    from types import SimpleNamespace
+    from agent.conversation_loop import _compression_deferred_result as build
+    agent = SimpleNamespace(session_id="s", _compression_skipped_due_to_lock=None, _flush_status_buffer=lambda: None)
+    return build(agent, [], 2)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("build", [_invalid_tool_call_result, _truncated_tool_args_result, _compression_deferred_result])
+def test_hermes_copy_on_a_partial_turn_is_not_sent_as_the_answer(build):
+    result = build()
+    assert result["partial"] and not result.get("failed") and result["final_response"]
+    assert _stream_with_deltas([], result) == ""
+
+
+@pytest.mark.parametrize("build", [_invalid_tool_call_result, _truncated_tool_args_result, _compression_deferred_result])
+def test_hermes_copy_on_a_partial_turn_is_not_sent_without_streaming(build):
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    assert _answer_text(build(), "cmpl-1") == ""
+
+
+def test_streamed_model_text_of_a_cut_short_turn_arrives_without_the_notice_after_it():
+    result = {"final_response": "the model's text\n\nResponse was cut short: raise max_tokens.", "partial": True,
+              "completed": False, "error": "Response remained truncated after 4 continuation attempts"}
+    assert _stream_with_deltas(["the model's ", "text"], result) == "the model's text"
+
+
+def test_a_completed_answer_without_deltas_still_arrives_in_both_paths():
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    result = {"final_response": "the answer", "completed": True}
+    assert _stream_with_deltas([], result) == "the answer"
+    assert _answer_text(result, "cmpl-1") == "the answer"
+
+
+def test_partial_model_text_still_arrives_without_streaming():
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    result = {"final_response": "the model's half answer", "completed": False, "partial": True,
+              "error": "connection dropped"}
+    assert _answer_text(result, "cmpl-1") == "the model's half answer"
