@@ -346,7 +346,9 @@ def _start_gateway(profile_name: str) -> None:
 
 def _stop_gateway(profile_name: str) -> bool:
     """``hermes -p <profile> gateway stop``; False when it failed or hung."""
-    cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "stop"]
+    # --yes interrupts live turns: without it the stop refuses while a chat is in flight and no tty
+    # is attached, the normal case under traffic, and the gateway keeps serving.
+    cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "stop", "--yes"]
     try:
         done = subprocess.run(cmd, check=False, env={**os.environ, "HERMES_NONINTERACTIVE": "1"}, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
@@ -363,8 +365,12 @@ def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
         profile_policy.verify_tool_lists(profile_dir)
     except Exception as exc:
         logger.error("profile %s: tool lists not applied, its gateway will not run: %s", profile_dir.name, exc)
-        profile_policy.block_profile(profile_dir, str(exc))
         detail = f"profile {profile_dir.name}: tool lists could not be applied"
+        try:
+            profile_policy.block_profile(profile_dir, str(exc))
+        except Exception as block_exc:  # the stop below must still run
+            logger.error("profile %s: could not be parked: %s", profile_dir.name, block_exc)
+            detail += f"; it could not be parked ({block_exc})"
         if running and not _stop_gateway(profile_dir.name):
             logger.error("profile %s: its gateway could not be stopped and may still serve", profile_dir.name)
             detail += "; its gateway could not be stopped and may still serve until restarted"
@@ -494,6 +500,10 @@ async def chat(payload: ChatRequest, request: Request):
     if not profiles_mod.profile_exists(name):
         raise HTTPException(status_code=404, detail=f"profile {name} not provisioned")
     profile_dir = profiles_mod.get_profile_dir(name)
+    # A parked profile (tool lists not applied, or an operator stop) is not served, even while a
+    # gateway that has not stopped yet would still answer.
+    if profiles_mod.profile_is_parked(profile_dir):
+        raise HTTPException(status_code=409, detail=f"profile {name} is parked")
     env = _read_env(profile_dir)
     port = env.get("API_SERVER_PORT")
     api_key = env.get("API_SERVER_KEY")
