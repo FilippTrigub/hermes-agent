@@ -427,21 +427,24 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
 
     slug = _validate_slug(body.campaign_slug)
     created: dict[str, Any] = {}
+    restarted_ports: list[int] = []
     for role in _ROLES:
         name = _profile_name(slug, role)
         if profiles_mod.profile_exists(name):
             if body.refresh:
                 _refresh_profile(profiles_mod.get_profile_dir(name), role, slug)
                 _verify_or_block(profiles_mod.get_profile_dir(name), running=True)
-                # Passing, it counts as a start: a parked profile is unparked and its gateway started.
-                was_parked = profiles_mod.profile_is_parked(profiles_mod.get_profile_dir(name))
+                # Passing, it counts as a start: any park is cleared and the gateway started. `gateway
+                # start` on a slot that is already up does nothing, so this also recovers a profile
+                # left stopped by a failed start or a crash right after an unpark.
                 profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
-                if was_parked:
-                    _start_gateway(name)
+                _start_gateway(name)
+                port = _read_env(profiles_mod.get_profile_dir(name)).get("API_SERVER_PORT")
+                if port and port.isdigit():
+                    restarted_ports.append(int(port))
                 created[role] = {"name": name, "already_existed": True, "refreshed": True}
             else:
                 created[role] = {"name": name, "already_existed": True}
-            # No _start_gateway here either way: the profile's gateway is already running.
             # Note a refresh is not fully live until that gateway is restarted if the tool
             # allowlist changed — see _refresh_profile. Prompt-only changes need nothing.
             continue
@@ -460,17 +463,19 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
             path, mcp_url=body.mcp_url, mcp_api_key=body.mcp_api_key, tools_include=tools
         )
         apply_profile_policy(path)
-        _verify_or_block(path, running=False)
+        # Port and key first: a profile parked by the check below is complete, so the refresh or
+        # start that later finds its lists valid brings up a servable gateway.
         port = _allocate_port()
         _write_env(path, {
             "API_SERVER_HOST": "127.0.0.1",
             "API_SERVER_PORT": str(port),
             "API_SERVER_KEY": secrets.token_urlsafe(32),
         })
+        _verify_or_block(path, running=False)
         _start_gateway(name)
         created[role] = {"name": name, "already_existed": False, "port": port}
 
-    await _wait_until_listening([p["port"] for p in created.values() if "port" in p])
+    await _wait_until_listening([p["port"] for p in created.values() if "port" in p] + restarted_ports)
     return {"ok": True, "campaign_id": body.campaign_id, "profiles": created}
 
 

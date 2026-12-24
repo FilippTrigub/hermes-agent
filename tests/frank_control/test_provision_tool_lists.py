@@ -149,4 +149,80 @@ def test_a_passing_refresh_unparks_and_starts_the_gateway(frank):
     assert _provision(client, refresh=True).status_code == 200
     assert not (profile / "gateway.parked").exists()
     assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
-    assert started == ["frank-camp-a-volunteer"]
+    assert "frank-camp-a-volunteer" in started
+
+
+# -- a passing refresh always (re)starts the gateway; a profile parked at creation is complete -----
+
+def _refresh(client):
+    return _provision(client, refresh=True)
+
+
+def test_a_passing_refresh_always_starts_the_gateway_and_waits_for_it(frank, monkeypatch):
+    """Stopped with no marker (a failed start, a crash right after an unpark): the refresh starts it."""
+    client, started, _, home = frank
+    from frank_control import app as app_mod
+    assert _provision(client).status_code == 200
+    profile = home / "profiles" / "frank-camp-a-volunteer"
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+    waited = []
+
+    async def record(ports):
+        waited.extend(ports)
+    monkeypatch.setattr(app_mod, "_wait_until_listening", record)
+    started.clear()
+    assert _refresh(client).status_code == 200
+    assert started == ["frank-camp-a-admin", "frank-camp-a-volunteer"]
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
+    env = app_mod._read_env(profile)
+    assert int(env["API_SERVER_PORT"]) in waited
+
+
+def test_a_dangling_symlink_marker_is_cleared_by_a_passing_refresh(frank):
+    client, started, _, home = frank
+    assert _provision(client).status_code == 200
+    profile = home / "profiles" / "frank-camp-a-volunteer"
+    (profile / "gateway.parked").symlink_to(profile / "no-such-file")
+    started.clear()
+    assert _refresh(client).status_code == 200
+    assert not (profile / "gateway.parked").is_symlink() and "frank-camp-a-volunteer" in started
+
+
+def test_a_profile_parked_at_creation_is_servable_once_fixed(frank, monkeypatch):
+    client, started, _, home = frank
+    from frank_control import app as app_mod, profile_policy
+    real_verify = profile_policy.verify_tool_lists
+
+    def refuse(profile_dir):
+        raise profile_policy.ToolListError("not yet")
+    monkeypatch.setattr(profile_policy, "verify_tool_lists", refuse)
+    assert _provision(client).status_code == 500
+    profile = home / "profiles" / "frank-camp-a-admin"
+    env = app_mod._read_env(profile)
+    assert env.get("API_SERVER_PORT") and env.get("API_SERVER_KEY")
+    monkeypatch.setattr(profile_policy, "verify_tool_lists", real_verify)
+    assert _refresh(client).status_code == 200
+    assert not (profile / "gateway.parked").exists() and "frank-camp-a-admin" in started
+
+    class _Resp:
+        def json(self):
+            return {"choices": [{"message": {"content": "hi"}}]}
+
+    class _Client:
+        def __init__(self, *a, **k):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *a):
+            return False
+
+        async def post(self, url, json=None, headers=None):
+            assert url.endswith(f":{env['API_SERVER_PORT']}/v1/chat/completions")
+            return _Resp()
+    monkeypatch.setattr(app_mod.httpx, "AsyncClient", _Client)
+    reply = client.post("/frank/chat", headers={"Authorization": f"Bearer {SECRET}"}, json={
+        "campaign_slug": "camp-a", "role": "admin", "session_key": "web:1",
+        "body": {"messages": [{"role": "user", "content": "hi"}]}})
+    assert reply.status_code == 200 and reply.json()["choices"][0]["message"]["content"] == "hi"
