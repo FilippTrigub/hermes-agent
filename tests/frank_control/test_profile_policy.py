@@ -191,3 +191,40 @@ def test_a_fixed_profile_starts_again_but_an_operator_stop_stays(home):
     (stopped / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
     assert main() == 0
     assert (stopped / "gateway.parked").exists()
+
+
+def test_the_skill_curator_is_off_and_a_profile_that_turns_it_on_does_not_start(home):
+    profile = _valid(home)
+    assert main() == 0
+    assert _config(profile)["curator"]["enabled"] is False
+    _edit(profile, lambda c: c["curator"].update({"enabled": True}))
+    assert main() == 1
+    assert _blocked(profile)
+
+
+@pytest.mark.parametrize("managed", [
+    {"mcp_servers": {"other": {"url": "https://example.invalid/mcp"}}},
+    {"plugins": {"enabled": ["spotify"]}},
+    {"platform_toolsets": {"api_server": ["terminal"]}},
+    {"curator": {"enabled": True}},
+], ids=["mcp", "plugins", "toolsets", "curator"])
+def test_a_managed_layer_that_sets_a_tool_source_stops_every_assistant(home, monkeypatch, managed):
+    profile = _valid(home)
+    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config", lambda **kw: managed)
+    assert main() == 1
+    assert _blocked(profile)
+
+
+def test_a_managed_layer_that_leaves_tool_sources_alone_is_fine(home, monkeypatch):
+    profile = _valid(home)
+    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config", lambda **kw: {"display": {"compact": True}})
+    assert main() == 0 and not _blocked(profile)
+
+
+def test_an_unreadable_managed_layer_stops_every_assistant(home, monkeypatch):
+    profile = _valid(home)
+
+    def broken(**kw):
+        raise ValueError("managed config.yaml does not parse")
+    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config", broken)
+    assert main() == 1 and _blocked(profile)

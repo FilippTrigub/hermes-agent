@@ -44,6 +44,9 @@ DEFAULTS: dict[str, Any] = {
     "agent.max_turns": 90,
     # v1 adds a model call per new conversation to name it. Nothing in Frank shows the title.
     "auxiliary.title_generation.enabled": False,
+    # The skill curator forks an agent with skill_manage that writes into skills/, which every user
+    # of the role can read and which is loaded into prompts. verify_tool_lists refuses it on.
+    "curator.enabled": False,
 }
 
 # The Hermes-side toolset allowlist, which is a different thing from the MCP
@@ -157,6 +160,21 @@ class ToolListError(Exception):
     """A frank profile's tool lists are missing, unreadable or name something they must not."""
 
 
+# Keys of the machine-wide managed config (/etc/hermes/config.yaml) that would change a frank
+# profile's tools behind its own config.yaml: the runtime merges that layer over it, managed wins.
+_MANAGED_TOOL_KEYS = ("mcp_servers", "plugins", "platform_toolsets", "toolsets", "agent.disabled_toolsets",
+                      "curator")
+
+
+def _verify_managed_layer() -> None:
+    from hermes_cli import managed_scope
+
+    managed = managed_scope.load_managed_config(strict=True) or {}
+    pinned = [key for key in _MANAGED_TOOL_KEYS if _lookup(managed, key) is not _ABSENT]
+    if pinned:
+        raise ToolListError(f"the managed config sets {', '.join(pinned)}, which frank profiles must own")
+
+
 def verify_tool_lists(profile_dir: Path) -> None:
     """Raise ``ToolListError`` unless the profile's tool lists are exactly what a frank assistant may
     run with: the toolset allowlist, every name in it a toolset this Hermes knows, ``connections``
@@ -195,6 +213,9 @@ def verify_tool_lists(profile_dir: Path) -> None:
     plugins = _lookup(config, "plugins.enabled")
     if plugins not in (_ABSENT, None, []):
         raise ToolListError(f"plugins.enabled names plugins, which can add tools: {plugins!r}")
+    if _lookup(config, "curator.enabled") is not False:
+        raise ToolListError("curator.enabled is not false (the curator writes into skills/)")
+    _verify_managed_layer()
 
 
 # Upstream's own operator stop: a ``gateway.parked`` marker keeps the host multiplexer off the profile
