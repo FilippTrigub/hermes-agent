@@ -19,7 +19,7 @@ def frank(monkeypatch, tmp_path):
     from frank_control import app as app_mod
     started, stopped = [], []
     monkeypatch.setattr(app_mod, "_start_gateway", started.append)
-    monkeypatch.setattr(app_mod, "_stop_gateway", stopped.append)
+    monkeypatch.setattr(app_mod, "_stop_gateway", lambda name: stopped.append(name) or True)
 
     async def no_wait(ports):
         return None
@@ -70,3 +70,30 @@ def test_a_refresh_that_leaves_invalid_lists_parks_and_stops_the_gateway(frank):
     assert _parked(home, "frank-camp-a-volunteer") and stopped == ["frank-camp-a-volunteer"]
     assert json.loads((home / "profiles" / "frank-camp-a-volunteer" / "gateway_state.json").read_text())[
         "desired_state"] == "stopped"
+
+
+def test_a_gateway_that_will_not_stop_is_reported_and_stays_parked(frank, monkeypatch):
+    client, _, _, home = frank
+    from frank_control import app as app_mod
+    assert _provision(client).status_code == 200
+    config = home / "profiles" / "frank-camp-a-volunteer" / "config.yaml"
+    cfg = yaml.safe_load(config.read_text())
+    cfg["mcp_servers"]["other"] = {"url": "https://other.example.invalid/mcp"}
+    config.write_text(yaml.safe_dump(cfg))
+    monkeypatch.setattr(app_mod, "_stop_gateway", lambda name: False)
+    response = _provision(client, refresh=True)
+    assert response.status_code == 500
+    assert "could not be stopped" in response.json()["detail"]
+    assert _parked(home, "frank-camp-a-volunteer")
+
+
+def test_stop_gateway_reports_a_failed_stop(monkeypatch):
+    import subprocess
+    from frank_control import app as app_mod
+    monkeypatch.setattr(app_mod.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1))
+    assert app_mod._stop_gateway("frank-x-admin") is False
+
+    def hang(*a, **k):
+        raise subprocess.TimeoutExpired("hermes", 60)
+    monkeypatch.setattr(app_mod.subprocess, "run", hang)
+    assert app_mod._stop_gateway("frank-x-admin") is False

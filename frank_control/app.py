@@ -344,9 +344,14 @@ def _start_gateway(profile_name: str) -> None:
     )
 
 
-def _stop_gateway(profile_name: str) -> None:
+def _stop_gateway(profile_name: str) -> bool:
+    """``hermes -p <profile> gateway stop``; False when it failed or hung."""
     cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "stop"]
-    subprocess.run(cmd, check=False, env={**os.environ, "HERMES_NONINTERACTIVE": "1"}, timeout=60)
+    try:
+        done = subprocess.run(cmd, check=False, env={**os.environ, "HERMES_NONINTERACTIVE": "1"}, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
 
 
 def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
@@ -359,10 +364,11 @@ def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
     except Exception as exc:
         logger.error("profile %s: tool lists not applied, its gateway will not run: %s", profile_dir.name, exc)
         profile_policy.block_profile(profile_dir, str(exc))
-        if running:
-            _stop_gateway(profile_dir.name)
-        raise HTTPException(status_code=500,
-                            detail=f"profile {profile_dir.name}: tool lists could not be applied") from exc
+        detail = f"profile {profile_dir.name}: tool lists could not be applied"
+        if running and not _stop_gateway(profile_dir.name):
+            logger.error("profile %s: its gateway could not be stopped and may still serve", profile_dir.name)
+            detail += "; its gateway could not be stopped and may still serve until restarted"
+        raise HTTPException(status_code=500, detail=detail) from exc
 
 
 # A v1 gateway takes 10 to 20 s to listen on the VM's two cores.
