@@ -10,10 +10,15 @@ pytestmark = pytest.mark.upgrade
 PROFILES = [(c, r) for c in ("camp-a", "camp-b") for r in ("admin", "volunteer")]
 FACT = "volunteers park behind the library"
 FIRST = "SAY:the bake sale is on the ninth"
+UNSTAMPED = "SAY:the phone bank opens at six"
 
 
 def name(slug, role):
     return f"frank-{slug}-{role}"
+
+
+def legacy_sid(first: str) -> str:
+    return "api-" + hashlib.sha256(f"{SYSTEM}\n{first}".encode()).hexdigest()[:16]
 
 
 def snapshot(s) -> dict:
@@ -52,6 +57,13 @@ def upgraded():
         for slug, role in PROFILES:
             s.chat_when_ready(slug, role, f"SAY:hello from {slug} {role}")
         s.chat("camp-a", "admin", FIRST, "web:7")
+        s.chat("camp-a", "admin", UNSTAMPED, "web:7")
+        # Production stamps each API session with its user's key (3b6c817e669); the old image here
+        # predates that, so stamp the FIRST conversation the way production has.
+        s.py("import sqlite3\n"
+             f"c = sqlite3.connect('/opt/data/profiles/{name('camp-a', 'admin')}/state.db')\n"
+             f"c.execute(\"update sessions set session_key = 'web:7' where id = '{legacy_sid(FIRST)}'\")\n"
+             "c.commit()")
         s.chat("camp-a", "admin", "TOOL:memory " + json.dumps(
             {"action": "add", "target": "memory", "content": FACT}), "web:7")
         before = snapshot(s)
@@ -87,13 +99,20 @@ def test_settings_keys_prompts_and_transcripts_are_carried_over(upgraded):
 
 @pytest.mark.contract("UPG-3", "SESS-1")
 def test_an_old_conversation_continues_in_the_same_session(upgraded):
+    """A conversation stamped with its user's key continues in place; an unstamped one, which
+    could be anyone's, continues in a new session of that user, the model still seeing its history."""
     s = upgraded["s"]
-    s.chat("camp-a", "admin", [{"role": "user", "content": FIRST}, {"role": "assistant", "content": FIRST[4:]},
-                               {"role": "user", "content": "SAY:continued after upgrade"}], "web:7")
-    sid = "api-" + hashlib.sha256(f"{SYSTEM}\n{FIRST}".encode()).hexdigest()[:16]
-    rows = s.sql(name("camp-a", "admin"), f"select content from messages where session_id = '{sid}'")
-    said = " ".join(str(r[0]) for r in rows)
+    for first, word in ((FIRST, "continued after upgrade"), (UNSTAMPED, "unstamped continued")):
+        s.chat("camp-a", "admin", [{"role": "user", "content": first}, {"role": "assistant", "content": first[4:]},
+                                   {"role": "user", "content": f"SAY:{word}"}], "web:7")
+        assert first[4:] in prompt_text(s.model_calls(word)[-1])
+    said = " ".join(str(r[0]) for r in s.sql(
+        name("camp-a", "admin"), f"select content from messages where session_id = '{legacy_sid(FIRST)}'"))
     assert "bake sale" in said and "continued after upgrade" in said
+    keyed = "api-" + hashlib.sha256(f"web:7\0{SYSTEM}\n{UNSTAMPED}".encode()).hexdigest()[:16]
+    said = " ".join(str(r[0]) for r in s.sql(
+        name("camp-a", "admin"), f"select content from messages where session_id = '{keyed}'"))
+    assert "unstamped continued" in said
 
 
 @pytest.mark.contract("UPG-3", "SESS-2")
