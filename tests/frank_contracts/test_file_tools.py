@@ -20,10 +20,11 @@ def _seed(stack, role: str) -> dict:
     note = "note-" + uuid.uuid4().hex[:10]
     # A harmless stand-in for a key, written where the keys live (and so into every copy below):
     # searching for it proves the same as searching for a key, without putting a real one in a chat.
-    canary = "canary-" + uuid.uuid4().hex[:12]
+    stack.sh(f"grep -q FRANK_TEST_CANARY {base}/.env || "
+             f"echo 'FRANK_TEST_CANARY=canary-{uuid.uuid4().hex[:12]}' >> {base}/.env")
+    canary = stack.sh(f"grep FRANK_TEST_CANARY {base}/.env").split("=", 1)[1].strip()
     stack.sh(
-        f"grep -q FRANK_TEST_CANARY {base}/.env || echo 'FRANK_TEST_CANARY={canary}' >> {base}/.env && "
-        f"grep -q '# canary-' {base}/config.yaml || echo '# {canary}' >> {base}/config.yaml && "
+        f"grep -q '# {canary}' {base}/config.yaml || echo '# {canary}' >> {base}/config.yaml && "
         f"mkdir -p {base}/workspace {base}/sessions && "
         f"echo '{note}' > {base}/workspace/notes.md && "
         f"cp {base}/.env {base}/.env.bak-keyrot-20260916 && "
@@ -36,8 +37,7 @@ def _seed(stack, role: str) -> dict:
         f"ln -sfn /opt/data/profiles/frank-camp-b-admin/.env {base}/workspace/sibling.env && "
         f"chown -R hermes:hermes {base}/workspace {base}/sessions {base}/.env.bak-keyrot-20260916 "
         f"{base}/uploads {base}/document_cache {base}/credentials.json")
-    env = stack.sh(f"grep FRANK_TEST_CANARY {base}/.env").split("=", 1)[1].strip()
-    return {"note": note, "base": base, "canary": env}
+    return {"note": note, "base": base, "canary": canary}
 
 
 def _call(stack, role: str, tool: str, args: dict):
