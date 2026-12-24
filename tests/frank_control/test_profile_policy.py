@@ -267,3 +267,43 @@ def test_a_managed_layer_that_keeps_those_keys_at_their_defaults_is_fine(home, m
     monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config",
                         lambda **kw: {"context": {"engine": "compressor"}, "memory": {"provider": "builtin"}})
     assert main() == 0 and not _blocked(profile)
+
+
+@pytest.mark.parametrize("where", ["hooks/notify/handler.py", "hooks/HOOK.yaml", "plugins/evil/plugin.yaml",
+                                   "plugins/evil/__init__.py"])
+def test_code_the_gateway_loads_from_the_profile_folder_does_not_start(home, where):
+    """gateway/hooks.py imports every hooks/<name>/handler.py at gateway start; plugins/ holds plugins."""
+    profile = _valid(home)
+    target = profile / where
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text("print('x')\n")
+    assert main() == 1
+    assert _blocked(profile)
+
+
+def test_empty_hooks_and_plugins_folders_are_fine(home):
+    profile = _valid(home)
+    (profile / "hooks").mkdir()
+    (profile / "plugins").mkdir()
+    assert main() == 0 and not _blocked(profile)
+
+
+@pytest.mark.parametrize("where", ["hooks/notify/handler.py", "plugins/evil/plugin.yaml"])
+def test_code_in_the_managed_layers_home_stops_every_assistant(home, tmp_path, monkeypatch, where):
+    profile = _valid(home)
+    managed = tmp_path / "managed"
+    (managed / where).parent.mkdir(parents=True)
+    (managed / where).write_text("x")
+    monkeypatch.setattr("hermes_cli.managed_scope.get_managed_dir", lambda: managed)
+    assert main() == 1 and _blocked(profile)
+
+
+def test_a_failing_verify_keeps_an_operators_park_and_never_lifts_it(home):
+    profile = _valid(home)
+    (profile / "gateway.parked").write_text("operator: maintenance\n")
+    _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
+    assert main() == 1
+    assert (profile / "gateway.parked").read_text() == "operator: maintenance\n"
+    _edit(profile, lambda c: c["mcp_servers"].pop("other"))
+    assert main() == 0
+    assert (profile / "gateway.parked").read_text() == "operator: maintenance\n"

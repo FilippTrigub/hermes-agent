@@ -181,8 +181,28 @@ def _verify_no_added_code(config: Any) -> None:
         raise ToolListError("hooks are set, which run shell commands")
 
 
+# Folders whose code Hermes loads with no tool call: gateway/hooks.py imports every
+# hooks/<name>/handler.py at gateway start, and plugins/ holds directory plugins.
+_CODE_DIRS = ("hooks", "plugins")
+
+
+def _verify_no_loaded_code(home: Path, where: str) -> None:
+    for name in _CODE_DIRS:
+        folder = home / name
+        try:
+            entries = sorted(entry.name for entry in folder.iterdir()) if folder.is_dir() else []
+        except OSError as exc:
+            raise ToolListError(f"{where}'s {name}/ cannot be read: {exc}") from exc
+        if entries:
+            raise ToolListError(f"{where}'s {name}/ holds {', '.join(entries[:5])}: code Hermes loads at start")
+
+
 def _verify_managed_layer() -> None:
     from hermes_cli import managed_scope
+
+    managed_dir = managed_scope.get_managed_dir()
+    if managed_dir is not None:
+        _verify_no_loaded_code(Path(managed_dir), "the managed config")
 
     managed = managed_scope.load_managed_config(strict=True) or {}
     pinned = [key for key in _MANAGED_TOOL_KEYS if _lookup(managed, key) is not _ABSENT]
@@ -235,6 +255,7 @@ def verify_tool_lists(profile_dir: Path) -> None:
     if _lookup(config, "curator.enabled") is not False:
         raise ToolListError("curator.enabled is not false (the curator writes into skills/)")
     _verify_no_added_code(config)
+    _verify_no_loaded_code(profile_dir, "the profile")
     _verify_managed_layer()
 
 
@@ -262,7 +283,17 @@ def block_profile(profile_dir: Path, reason: str) -> None:
     """Keep the profile's gateway from starting: parked for the host, stopped for its own slot."""
     from hermes_cli.profiles import parked_marker_path
 
-    parked_marker_path(profile_dir).write_text(f"{_BLOCK_PREFIX} {reason}\n", encoding="utf-8")
+    marker = parked_marker_path(profile_dir)
+    try:
+        existing = marker.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = None
+    except (OSError, UnicodeDecodeError):
+        existing = ""  # unreadable: someone else's, never overwritten
+    # An operator's park stays exactly as written: overwriting it with frank's text would let the next
+    # passing verification lift it (unblock_profile removes only frank's own markers).
+    if existing is None or existing.startswith(_BLOCK_PREFIX):
+        marker.write_text(f"{_BLOCK_PREFIX} {reason}\n", encoding="utf-8")
     _set_desired_state(profile_dir, "stopped")
 
 
