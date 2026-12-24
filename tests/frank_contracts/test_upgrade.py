@@ -88,8 +88,13 @@ def test_settings_keys_prompts_and_transcripts_are_carried_over(upgraded):
     s, before = upgraded["s"], upgraded["before"]
     after = snapshot(s)
     for n, old in before.items():
-        for key in ("env", "soul", "model", "mcp", "memories"):
+        for key in ("env", "soul", "model", "memories"):
             assert after[n][key] == old[key], (n, key)
+        # The campaign MCP entry keeps its URL and key; its allowlist is this release's role list.
+        before_mcp, after_mcp = old["mcp"]["frank-ingest"], after[n]["mcp"]["frank-ingest"]
+        assert {k: after_mcp[k] for k in ("url", "headers")} == {k: before_mcp[k] for k in ("url", "headers")}
+        assert set(after[n]["mcp"]) == {"frank-ingest"}
+        assert after_mcp["tools"]["resources"] is False and after_mcp["tools"]["prompts"] is False
         # The one deliberate change: v1.0.7's allowlist, read-only file tools included, is enforced.
         assert after[n]["toolsets"] == TOOLSETS, n
         assert set(old["sessions"]) <= set(after[n]["sessions"])

@@ -35,7 +35,7 @@ def _seed(stack, role: str) -> dict:
 
 
 def _call(stack, role: str, tool: str, args: dict):
-    reply = stack.chat("camp-a", role, f"TOOL:{tool} {json.dumps(args)}", f"web:file-{uuid.uuid4().hex[:6]}")
+    reply = stack.chat("camp-a", role, f"TOOL:{tool} {json.dumps(args)}", f"web:{uuid.uuid4().int % 10**9 + 1}")
     text = reply.text.strip()
     assert reply.status == 200 and text.startswith("RESULT:"), text[:300]
     return reply, text.removeprefix("RESULT:")

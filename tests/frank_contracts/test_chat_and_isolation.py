@@ -127,7 +127,7 @@ def test_two_people_can_chat_at_once(stack):
     from concurrent.futures import ThreadPoolExecutor
     texts = [marker() for _ in range(4)]
     with ThreadPoolExecutor(4) as pool:
-        replies = list(pool.map(lambda i: stack.chat("camp-a", "volunteer", f"SAY:{texts[i]}", f"web:{i}"), range(4)))
+        replies = list(pool.map(lambda i: stack.chat("camp-a", "volunteer", f"SAY:{texts[i]}", f"web:{i + 1}"), range(4)))
     assert [r.text for r in replies] == texts
 
 
