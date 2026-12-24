@@ -215,3 +215,33 @@ def test_the_route_key_alone_is_not_a_signed_in_user(frank):
     set_session_vars(platform="api_server", session_key="web:7")
     out = _search(frank, query="otter")
     assert json.loads(out)["success"] is False and "MINE" not in out
+
+
+@pytest.mark.parametrize("sid", [
+    f"{OWN}/{OTHER}/s_b",
+    f"{OWN}/{OTHER}/",
+    f"{OWN}/nonexistent-profile/s_b",
+    f"/{OTHER}/s_b",
+    f"{OWN}//s_b",
+])
+def test_a_nested_profile_in_the_session_id_is_refused(frank, sid):
+    out = _search(frank, session_id=sid)
+    data = json.loads(out)
+    assert data["success"] is False and data["error"] == "This assistant can only search its own past conversations."
+    _assert_no_foreign(out)
+
+
+def test_existing_and_unknown_profiles_get_the_same_refusal(frank):
+    outs = {json.loads(_search(frank, **kw))["error"] for kw in (
+        {"profile": OTHER}, {"profile": "no-such-profile"}, {"session_id": f"{OTHER}/s_b"},
+        {"session_id": "no-such-profile/s_b"}, {"session_id": f"{OWN}/{OTHER}/s_b"},
+        {"session_id": f"{OWN}/no-such-profile/s_b"})}
+    assert outs == {"This assistant can only search its own past conversations."}
+
+
+def test_the_registry_handler_refuses_a_nested_profile(frank):
+    from tools.registry import registry
+    out = registry.dispatch("session_search", {"session_id": f"{OWN}/{OTHER}/s_b"},
+                            db=frank.db, current_session_id="s_current")
+    assert json.loads(out)["success"] is False
+    _assert_no_foreign(out)

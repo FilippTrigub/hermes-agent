@@ -80,7 +80,9 @@ def scope_request(own_profile: str, profile: Optional[str], session_id: Optional
         return NO_USER, session_id
     if isinstance(session_id, str) and "/" in session_id:
         embedded, _, rest = session_id.partition("/")
-        if embedded.strip() and embedded.strip() != own_profile:
+        # Session ids never contain "/": anything left after the own profile's prefix would make
+        # session_search derive (and open) another profile from it, so it is refused outright.
+        if embedded.strip() != own_profile or "/" in rest:
             return OTHER_PROFILE, session_id
         session_id = rest
     if profile is not None and str(profile).strip() and str(profile).strip() != own_profile:
