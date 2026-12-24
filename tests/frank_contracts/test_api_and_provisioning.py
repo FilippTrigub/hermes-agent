@@ -76,7 +76,7 @@ def test_a_session_key_that_is_not_a_signed_in_user_is_400(stack, key):
     assert stack.model_calls("SAY:no") == []
 
 
-
+@pytest.mark.contract("PROV-1", "PORT-1")
 def test_provision_response_and_ports(fresh_stack):
     result = fresh_stack.provision("11111111-1111-4111-8111-111111111111")
     assert result["ok"] is True and result["campaign_id"] == "11111111-1111-4111-8111-111111111111"
