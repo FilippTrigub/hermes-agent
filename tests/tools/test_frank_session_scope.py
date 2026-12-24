@@ -245,3 +245,26 @@ def test_the_registry_handler_refuses_a_nested_profile(frank):
                             db=frank.db, current_session_id="s_current")
     assert json.loads(out)["success"] is False
     _assert_no_foreign(out)
+
+
+def test_the_users_own_session_is_found_behind_400_stronger_foreign_matches(tmp_path, monkeypatch):
+    """One search batch is 300 hits; other users' sessions must not crowd the user's own out."""
+    home = tmp_path / "profiles" / OWN
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    db = SessionDB(home / "state.db")
+    try:
+        for n in range(400):
+            db.create_session(f"s_other_{n}", source="api_server", session_key=f"web:{1000 + n}")
+            db.append_message(f"s_other_{n}", role="user", content="walrus " * 20 + f"FOREIGN{n}")
+        db.create_session("s_mine", source="api_server", session_key="web:7")
+        db.append_message("s_mine", role="user", content="a single walrus MINE")
+        db.append_message("s_mine", role="assistant", content="noted MINE")
+        set_session_vars(platform="api_server", session_key=ROUTE, user_key="web:7")
+        out = session_search(db=db, query="walrus", limit=5)
+        data = json.loads(out)
+        assert data["success"] is True and [r["session_id"] for r in data["results"]] == ["s_mine"], out[:500]
+        assert "FOREIGN" not in out
+    finally:
+        reset_session_vars()
+        db.close()

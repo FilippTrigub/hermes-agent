@@ -42,6 +42,8 @@ USER_KEY_RE = re.compile(r"^web:[1-9][0-9]{0,18}$")
 
 # Recent-session candidates to page through when browsing for the user's own sessions.
 _BROWSE_CANDIDATES = 2000
+# Search rows to page through for the user's own hits: 10 batches of 200, as production did.
+_SEARCH_PAGE, _SEARCH_PAGES = 200, 10
 
 NO_USER = "Past conversations are unavailable: the signed-in user is not known."
 OTHER_PROFILE = "This assistant can only search its own past conversations."
@@ -183,9 +185,17 @@ class _Search:
     def __init__(self, inner: Any, owner: _Owner):
         self._inner, self._owner = inner, owner
 
-    def search_messages(self, *args, **kwargs):
-        hits = self._inner.search_messages(*args, **kwargs) or []
-        return [h for h in hits if self._owner.owns(getattr(h, "session_id", None))]
+    def search_messages(self, *args, limit: int = 20, offset: int = 0, **kwargs):
+        """The user's own hits, paging the store past other users' (stronger) matches: one store
+        batch can be all theirs in a busy profile. Up to ``_SEARCH_PAGE * _SEARCH_PAGES`` rows."""
+        kept: list = []
+        for page in range(_SEARCH_PAGES):
+            rows = list(self._inner.search_messages(
+                *args, limit=_SEARCH_PAGE, offset=page * _SEARCH_PAGE, **kwargs) or [])
+            kept.extend(h for h in rows if self._owner.owns(getattr(h, "session_id", None)))
+            if len(kept) >= offset + limit or len(rows) < _SEARCH_PAGE:
+                break
+        return kept[offset:offset + limit]
 
     def any_term_query(self, query, *args, **kwargs):
         return self._inner.any_term_query(query, *args, **kwargs)
