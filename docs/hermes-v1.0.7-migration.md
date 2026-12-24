@@ -39,6 +39,12 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 | Gateways | Every profile gets `gateway.standalone: true`, so each keeps its process, port and key. Upstream calls this temporary. `STANDALONE_GATEWAYS` in `frank_control/profile_policy.py` is the one switch. |
 | Existing profiles | `docker/cont-init.d/016-frank-profile-policy` applies `profile_policy.py` at every start, before gateways are chosen. Without it the host gateway adopts them and all their chats fail. |
 | Tool boundary | v1's config migration appends the `connections` toolset to the saved allowlist. The policy restores the exact list and declines that toolset. |
+| User key in the turn | Under v1.0.7's session authority a chat turn runs on the session's internal route key. The `X-Hermes-Session-Key` value now rides the admission's settings (`user_key`) and is bound beside the route as `bound_user_key()` (`gateway/session_context.py`, `gateway/session_api_turn.py`, `gateway/run.py`). |
+| Chat owner and identity | The user key joins the chat session id (`_derive_chat_session_id`), and the first binding of each API session records it as the owner in `state_meta` (`frank.session.owner.v1.<id>`, `persistence/sqlite/authority/_binding_api.py`). No schema change. |
+| User id to frank-ingest | Calls to the MCP server `frank-ingest` carry `_meta["quincy/session-key"]` (`tools/mcp/handlers.py`); the SOUL.md templates no longer ask the model for an id. Ported from production. |
+| Outage text | A failed Chat Completions turn sends no failure copy as its answer; it is logged (`gateway/platforms/api_server_openai_routes.py`). |
+| Tool lists fail closed | `profile_policy.py` verifies every frank profile's tool lists at each start and parks a profile that fails, so its gateway stays down while the others start (SEC-5). |
+| Deploy check | `deploy-frank.yml` reports success only once every assistant's gateway answers an authenticated request, waiting up to 420 s (DEP-5). |
 | Session search per user | Ported from production `3b6c817e669`: in a frank profile `session_search` reads only the active profile and only sessions whose lineage root carries the signed-in user's session key (`tools/frank_session_scope.py`, hook at the top of `session_search()`, contract SESS-5). v1.0.7's API binding overwrites `sessions.session_key` with its internal route, so the owner is a separate record written when the session is first bound (`frank.session.owner.v1.<id>` in `state_meta`), and the user's key reaches the turn beside the route (`bound_user_key()`). Sessions written before that have no owner and are never returned, unless an earlier release stamped that user's key on them. |
 | Read-only file tools | Both roles get `read_file` and `search_files` (new toolset `file_read` in `tools/toolsets.py`; `file` with `write_file` and `patch` stays forbidden). Under a frank profile both reach only `SOUL.md`, `workspace/`, `plans/`, `skills/` and `memories/` in that profile's own folder, and no secret-shaped file there (`tools/builtin/files/profile_confinement.py`, contracts FILE-1 to FILE-6). The limit keys on the profile name and refuses when it cannot be applied. Search runs ripgrep only over files already allowed, so no match, count or hint comes from a refused file. Telemetry schema v4 lists the new toolset name (upstream's test requires every toolset there). |
 | Kept as in v0.18.2 | Campaign tools offered directly instead of behind a search tool; 90 model calls per turn at most; no minutes-long wait when the model is down; no extra model call to name a conversation. Operators can override these in a profile. |
@@ -67,9 +73,8 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 
 ## Known differences users can notice
 
-1. **Model outage.** v0.18.2 sends no text, and the admin chat then shows "I'm ready to help with this
-   campaign." v1.0.7 sends an English provider message as the answer, with advice that means nothing
-   in Frank ("send /retry", "hermes fallback add"). Contract CHAT-7 fails. Open decision.
+1. **Model outage.** As in v0.18.2, no text is sent as the answer (CHAT-7). v1.0.7 writes its own
+   failure copy ("send /retry", "hermes fallback add"); the port logs it on the VM instead of sending it.
 2. **Creating a campaign** takes about 17 s longer, see above.
 3. **Files.** Assistants can now read and search `SOUL.md`, `memories/`, `workspace/`, `plans/` and
    `skills/` in their own profile folder, and nothing else: an allowlist, so files a later Hermes
@@ -78,8 +83,17 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 4. **Core system prompt.** Upstream rewrote it, so tone and length of answers can shift. Tests with a
    stub model cannot show this.
 
-Already broken before the migration and unchanged by it: the prompts tell the assistant to use the user
-id from its session key, but neither version shows the model that key (SESS-4).
+5. **One chat per user.** Two users who open with the same message used to share one session. The
+   user's key is now part of the session id (SESS-1, SESS-6), so a conversation that was going on at
+   the cutover continues in place only if production had stamped it with its user's key (it has since
+   `3b6c817e669`); otherwise its next turn starts a new session of that user. The model still sees the
+   history the client sends.
+6. **Session search per user.** An assistant finds only the signed-in user's own past conversations
+   (SESS-5). Conversations from before production stamped user keys belong to nobody and are found by
+   nobody (UPG-4).
+
+The user id now reaches frank-ingest with every campaign tool call (SESS-4), as in production since
+`c29e5bbe8a1`; the prompts no longer ask the model for it.
 
 ## Runbook
 
@@ -140,6 +154,10 @@ All must hold. Otherwise roll back, early rather than late: every further chat i
       profile folder refuses; asked to read `SOUL.md`, it can.
 - [ ] An assistant finds a conversation from before the cutover.
 - [ ] Provisioning a test campaign and its first chat work from the app.
+- [ ] The workflow log shows `assistants answering: N of N` with N the number of assistants.
+- [ ] `docker logs quincy-hermes 2>&1 | grep 'tool lists not applied'` is empty.
+- [ ] Two test users of one campaign: each finds only their own earlier chat with session search, and
+      an admin tool call in frank-ingest is attributed to the signed-in admin.
 - [ ] At least 1 GB of memory is free, and `docker inspect quincy-hermes --format '{{.RestartCount}}'` is 0.
 
 ### 5. Rollback
@@ -238,8 +256,8 @@ and deploy contracts need both versions, so v0.18.2 has no result of its own the
 | DEP-5 | n/a | pass |
 | DEP-6 | n/a | pass |
 
-- **CHAT-7** is new with the port: see "Known differences".
-- **SESS-4** fails on both versions, so the migration does not cause it.
+- **CHAT-7** was new with the port and **SESS-4** failed on both versions; both are fixed since, see
+  "Finishing the port" below.
 
 Also run: 17 unit tests in `tests/frank_control`; upstream's own tests around the patched core file
 and the gateway hosting code (206 passed, 3 skipped, before the last `frank_control` change); and one
@@ -273,6 +291,14 @@ The first version refused a list of names. An independent review planted 63 file
 could read 49 of them (other caches, uploads, `credentials.json`, `*.pem`, `id_rsa`, ...), so the rule
 is now an allowlist: only `SOUL.md`, `workspace/`, `plans/`, `skills/` and `memories/`, with
 secret-shaped names refused inside them too. The unit test plants a sample of those names.
+
+### Finishing the port (2026-12-24)
+
+Built test-first on the same branch: the user key into the turn, the owner of each chat, one chat
+per user (SESS-6), the user id to frank-ingest (SESS-4), session search per user (SESS-5), no
+failure copy as an answer (CHAT-7), tool lists that fail closed (SEC-5) and the deploy check (DEP-5).
+The full contract suite on the final code commit is recorded in the pull request; every contract,
+CHAT-7 and SESS-4 included, is expected to pass.
 
 **Not tested:** real Azure model calls, frank-ingest itself, real campaign data, the VM, Caddy, ACR and
 `az vm run-command`, and long running times.
