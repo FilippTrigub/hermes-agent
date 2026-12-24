@@ -111,6 +111,8 @@ jobs:
           BACKUP_DIR=/opt/hermes-backups
           mkdir -p -m 700 "$BACKUP_DIR"
           chmod 700 "$BACKUP_DIR"
+          # A job cancelled mid-backup leaves its half-written archive behind.
+          find "$BACKUP_DIR" -maxdepth 1 -name '*.partial' -type f -delete
           BACKUP="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${RUNNING##*:}.tgz"
           if ! (umask 077; tar -C /opt/hermes-data -czf "$BACKUP.partial" .); then
             rm -f "$BACKUP.partial"

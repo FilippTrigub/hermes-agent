@@ -106,9 +106,10 @@ def test_a_failed_backup_leaves_the_old_version_running(vm):
     vm.backups.chmod(0o755)
     for name in OLDER_ARCHIVES:
         (vm.backups / name).write_text("older archive")
+    (vm.backups / "20251231T000000Z-cancelled.tgz.partial").write_text("left by a cancelled job")
     done = vm.deploy("new", break_backup=True)
     assert done.returncode != 0 and "FRANK_DEPLOY_OK" not in done.stdout
-    # The half-written archive is gone and nothing older was pruned for a backup that failed.
+    # Half-written archives (this one, and one a cancelled job left) are gone; nothing older was pruned.
     assert sorted(p.name for p in vm.backups.iterdir()) == OLDER_ARCHIVES
     assert docker("inspect", vm.s.name, "--format", "{{.Config.Image}}") == f"{vm.repo}:old"
     vm.s.wait_healthy()
