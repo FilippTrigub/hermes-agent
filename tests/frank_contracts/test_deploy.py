@@ -65,7 +65,7 @@ class Vm:
         # Root on the VM reads the data directly; here a container does, writing to the same stdout file.
         tar = 'tar -C /opt/hermes-data -czf "$BACKUP.partial" .'
         assert text.count(tar) == 1
-        text = text.replace(tar, "false" if break_backup else (
+        text = text.replace(tar, 'echo half-written > "$BACKUP.partial"; false' if break_backup else (
             f"docker run --rm -v {self.s.volume}:/data:ro --entrypoint tar {image_from_env('FRANK_OLD_IMAGE')} "
             '-C /data -czf - . > "$BACKUP.partial"'))
         path = self.tmp / "redeploy.sh"
@@ -97,10 +97,19 @@ def vm(tmp_path_factory):
         v.down()
 
 
+OLDER_ARCHIVES = [f"2026010{n}T000000Z-older.tgz" for n in range(1, 5)]
+
+
 @pytest.mark.contract("DEP-4")
 def test_a_failed_backup_leaves_the_old_version_running(vm):
+    vm.backups.mkdir(mode=0o755)
+    vm.backups.chmod(0o755)
+    for name in OLDER_ARCHIVES:
+        (vm.backups / name).write_text("older archive")
     done = vm.deploy("new", break_backup=True)
     assert done.returncode != 0 and "FRANK_DEPLOY_OK" not in done.stdout
+    # The half-written archive is gone and nothing older was pruned for a backup that failed.
+    assert sorted(p.name for p in vm.backups.iterdir()) == OLDER_ARCHIVES
     assert docker("inspect", vm.s.name, "--format", "{{.Config.Image}}") == f"{vm.repo}:old"
     vm.s.wait_healthy()
     vm.s.chat_when_ready("camp-a", "admin", "SAY:unharmed")
@@ -124,6 +133,10 @@ def test_the_real_deploy_script_upgrades_the_vm(vm):
     assert docker("port", vm.s.name, "8910") == f"127.0.0.1:{vm.port}"
     tags = set(docker("images", vm.repo, "--format", "{{.Tag}}").split())
     assert tags == {"old", "new"}
+    # DEP-6: the backup directory is owner-only and keeps the newest three archives, this one included
+    assert vm.backups.stat().st_mode & 0o777 == 0o700
+    kept = sorted(p.name for p in vm.backups.iterdir())
+    assert len(kept) == 3 and kept[:2] == OLDER_ARCHIVES[2:] and kept[2].endswith("-old.tgz"), kept
     # DEP-5: the deploy reported success only once every assistant answered a request
     assert "assistants answering: 2 of 2" in done.stdout
     for role in ("admin", "volunteer"):

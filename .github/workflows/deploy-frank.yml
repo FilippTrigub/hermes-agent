@@ -106,17 +106,22 @@ jobs:
 
           # A newer Hermes upgrades every profile's state.db in place and an older one cannot read
           # it afterwards, so the previous image is only a rollback together with this archive.
-          # It holds API keys and conversations: root-only and on the VM. Nothing here deletes
-          # old archives; remove them by hand once they are no longer needed.
+          # It holds API keys and conversations: root-only and on the VM. The newest three archives
+          # are kept (this one included) so the disk cannot fill; copy one off the VM to keep it longer.
           BACKUP_DIR=/opt/hermes-backups
           mkdir -p -m 700 "$BACKUP_DIR"
+          chmod 700 "$BACKUP_DIR"
           BACKUP="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${RUNNING##*:}.tgz"
           if ! (umask 077; tar -C /opt/hermes-data -czf "$BACKUP.partial" .); then
+            rm -f "$BACKUP.partial"
             docker start quincy-hermes
             echo "FRANK_DEPLOY_FAILED: backup failed, previous container started again"
             exit 1
           fi
           mv "$BACKUP.partial" "$BACKUP"
+          # Names start with the UTC time, so a reverse sort is newest first.
+          find "$BACKUP_DIR" -maxdepth 1 -name '*.tgz' -printf '%f\n' | sort -r | tail -n +4 \
+            | while read -r old; do rm -f "$BACKUP_DIR/$old"; done
           du -sh "$BACKUP_DIR"
 
           docker rm quincy-hermes
