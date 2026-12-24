@@ -177,7 +177,7 @@ def test_a_toolset_hermes_does_not_know_stops_every_assistant(home, monkeypatch)
     assert _blocked(profile)
 
 
-def test_a_fixed_profile_starts_again_but_an_operator_stop_stays(home):
+def test_a_fixed_profile_starts_again_by_itself(home):
     profile = _valid(home)
     (profile / "config.yaml").write_text("a: [unclosed")
     assert main() == 1 and _blocked(profile)
@@ -186,12 +186,6 @@ def test_a_fixed_profile_starts_again_but_an_operator_stop_stays(home):
     assert main() == 0
     assert not (profile / "gateway.parked").exists()
     assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
-
-    stopped = _valid(home, "frank-eee-admin")
-    (stopped / "gateway.parked").write_text("")
-    (stopped / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
-    assert main() == 0
-    assert (stopped / "gateway.parked").exists()
 
 
 def test_the_skill_curator_is_off_and_a_profile_that_turns_it_on_does_not_start(home):
@@ -299,48 +293,53 @@ def test_code_in_the_managed_layers_home_stops_every_assistant(home, tmp_path, m
     assert main() == 1 and _blocked(profile)
 
 
-def test_a_failing_verify_keeps_an_operators_park_and_never_lifts_it(home):
+# -- recovery: nobody parks an assistant by hand; a broken one comes back on its own ---------------
+
+@pytest.mark.parametrize("marker", ["", "operator: maintenance\n", "frank: tool lists could not be applied: x\n"],
+                         ids=["empty", "foreign", "frank"])
+def test_any_park_marker_is_cleared_once_the_check_passes(home, capsys, marker):
     profile = _valid(home)
-    (profile / "gateway.parked").write_text("operator: maintenance\n")
-    _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
-    assert main() == 1
-    assert (profile / "gateway.parked").read_text() == "operator: maintenance\n"
-    _edit(profile, lambda c: c["mcp_servers"].pop("other"))
+    (profile / "gateway.parked").write_text(marker)
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
     assert main() == 0
-    assert (profile / "gateway.parked").read_text() == "operator: maintenance\n"
+    assert not (profile / "gateway.parked").exists()
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
+    assert capsys.readouterr().out.count(f"{profile.name}: tool lists valid, park cleared") == 1
 
 
-def test_a_profile_frank_stopped_under_an_operators_park_starts_once_both_are_resolved(home, capsys):
+def test_a_failing_check_parks_and_stops_over_any_marker(home):
     profile = _valid(home)
     (profile / "gateway.parked").write_text("operator: maintenance\n")
     _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
     assert main() == 1 and _blocked(profile)
-    # The operator lifts the park and the lists are fixed: frank's own stop is undone.
-    (profile / "gateway.parked").unlink()
+    assert (profile / "gateway.parked").read_text().startswith("frank: tool lists could not be applied:")
+
+
+def test_a_crash_right_after_the_marker_write_recovers_at_the_next_passing_start(home, monkeypatch):
+    profile = _valid(home)
+    _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
+
+    def crash(profile_dir, desired):
+        raise SystemExit("killed")
+    monkeypatch.setattr(profile_policy, "_set_desired_state", crash)
+    with pytest.raises(SystemExit):
+        profile_policy.block_profile(profile, "x")
+    assert (profile / "gateway.parked").exists()
+    monkeypatch.undo()
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
     _edit(profile, lambda c: c["mcp_servers"].pop("other"))
     assert main() == 0
+    assert not (profile / "gateway.parked").exists()
     assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
-    assert "valid again" in capsys.readouterr().out
-    assert main() == 0  # nothing left over to undo
 
 
-def test_an_operators_own_stop_is_left_alone_and_logged(home, capsys):
-    profile = _valid(home)
-    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
-    assert main() == 0
-    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "stopped"
-    out = capsys.readouterr().out
-    assert out.count("stopped by its own state") == 1 and profile.name in out
-
-
-def test_frank_writes_its_marker_whole_or_not_at_all(home, monkeypatch):
-    """An empty marker would read as an operator's park; the write goes through a temp file and os.replace."""
+def test_the_marker_is_written_whole_fsynced_then_replaced(home, monkeypatch):
     import os
     profile = _valid(home)
-    replaced = []
-    real_replace = os.replace
-    monkeypatch.setattr(profile_policy.os, "replace", lambda a, b: replaced.append(Path(b).name) or real_replace(a, b))
-    _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
-    assert main() == 1
-    assert "gateway.parked" in replaced
-    assert (profile / "gateway.parked").read_text().startswith("frank: tool lists could not be applied:")
+    calls = []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(profile_policy.os, "fsync", lambda fd: calls.append("fsync") or real_fsync(fd))
+    monkeypatch.setattr(profile_policy.os, "replace", lambda a, b: calls.append(("replace", Path(b).name)) or real_replace(a, b))
+    profile_policy.block_profile(profile, "x")
+    assert calls[:2] == ["fsync", ("replace", "gateway.parked")]
+    assert not list(profile.glob(".gateway.parked.*"))

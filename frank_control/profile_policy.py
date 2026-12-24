@@ -17,8 +17,8 @@ to False (which clears the key) and point ``/frank/chat`` at the shared listener
 **Tool lists fail closed.** After applying the policy, ``main`` verifies each profile's tool lists
 (``verify_tool_lists``). A profile whose config is missing or unreadable, or whose lists name a
 toolset Hermes does not know or a campaign tool the role lacks, is parked and its gateway stays
-down (``block_profile``); the other profiles start. A block this module set is lifted at the next
-start once the lists are valid again.
+down (``block_profile``); the other profiles start. At the next start whose check passes, any park
+marker is cleared and the gateway starts again.
 
 **DEFAULTS** pin what v0.18.2 did where v1.0.7's default would change what a user sees or what a
 turn costs. They are written only where the key is absent, so an operator's edit wins.
@@ -260,9 +260,9 @@ def verify_tool_lists(profile_dir: Path) -> None:
     _verify_managed_layer()
 
 
-# Upstream's own operator stop: a ``gateway.parked`` marker keeps the host multiplexer off the profile
-# and ``desired_state: stopped`` keeps its standalone slot down at boot (hermes_cli/container_boot.py).
-# The marker's text says frank set it, so only a block frank made is lifted again.
+# Upstream's own stop: a ``gateway.parked`` marker keeps the host multiplexer off the profile and
+# ``desired_state: stopped`` keeps its standalone slot down at boot (hermes_cli/container_boot.py).
+# The next start whose check passes clears any marker and sets running again.
 _BLOCK_PREFIX = "frank: tool lists could not be applied:"
 
 
@@ -280,15 +280,13 @@ def _set_desired_state(profile_dir: Path, desired: str) -> None:
     atomic_json_write(state_file, {**data, "desired_state": desired}, indent=None, separators=(",", ":"))
 
 
-# Frank's own record that it set desired_state to stopped: a later passing verification restores
-# running only for a stop frank made, even when the marker it would have written was an operator's.
-_STOP_NOTE = ".frank-policy-stopped"
-
-
 def _write_atomically(path: Path, text: str) -> None:
-    """Whole or not at all: a crash must not leave an empty marker, which reads as an operator's park."""
+    """Whole or not at all: written to a temp file in the same folder, fsynced, then moved in place."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
 
 
@@ -296,51 +294,22 @@ def block_profile(profile_dir: Path, reason: str) -> None:
     """Keep the profile's gateway from starting: parked for the host, stopped for its own slot."""
     from hermes_cli.profiles import parked_marker_path
 
-    marker = parked_marker_path(profile_dir)
-    try:
-        existing = marker.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        existing = None
-    except (OSError, UnicodeDecodeError):
-        existing = ""  # unreadable: someone else's, never overwritten
-    # An operator's park stays exactly as written: overwriting it with frank's text would let the next
-    # passing verification lift it (unblock_profile removes only frank's own markers).
-    if existing is None or existing.startswith(_BLOCK_PREFIX):
-        _write_atomically(marker, f"{_BLOCK_PREFIX} {reason}\n")
-    _write_atomically(profile_dir / _STOP_NOTE, f"{reason}\n")
+    _write_atomically(parked_marker_path(profile_dir), f"{_BLOCK_PREFIX} {reason}\n")
     _set_desired_state(profile_dir, "stopped")
 
 
-def unblock_profile(profile_dir: Path) -> str:
-    """Lift a block this module set, and nothing an operator set. Returns ``lifted``, ``parked``
-    (an operator's marker stays), ``stopped`` (desired_state stopped by someone else) or ``""``."""
+def unblock_profile(profile_dir: Path) -> bool:
+    """After a passing check: clear any park marker, whoever wrote it and whatever it holds, and let
+    the gateway start. Nobody parks an assistant by hand; a broken one recovers on its own. True
+    when there was a marker to clear."""
     from hermes_cli.profiles import parked_marker_path
 
-    marker, note = parked_marker_path(profile_dir), profile_dir / _STOP_NOTE
-    try:
-        text = marker.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        text = None
-    except (OSError, UnicodeDecodeError):
-        return "parked"
-    if text is not None and not text.startswith(_BLOCK_PREFIX):
-        return "parked"
-    if text is None and not note.exists():
-        state = _read_desired_state(profile_dir)
-        return "stopped" if state == "stopped" else ""
-    if text is not None:
-        marker.unlink()
-    note.unlink(missing_ok=True)
+    marker = parked_marker_path(profile_dir)
+    if not marker.exists():
+        return False
+    marker.unlink()
     _set_desired_state(profile_dir, "running")
-    return "lifted"
-
-
-def _read_desired_state(profile_dir: Path) -> Any:
-    try:
-        data = json.loads((profile_dir / "gateway_state.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return data.get("desired_state") if isinstance(data, dict) else None
+    return True
 
 
 def main() -> int:
@@ -359,11 +328,8 @@ def main() -> int:
             verify_tool_lists(profile_dir)
             if updates:
                 print(f"[frank] {profile_dir.name}: set {', '.join(sorted(updates))}")
-            lifted = unblock_profile(profile_dir)
-            if lifted == "lifted":
-                print(f"[frank] {profile_dir.name}: tool lists valid again, gateway may start")
-            elif lifted == "stopped":
-                print(f"[frank] {profile_dir.name}: valid, but stopped by its own state (desired_state: stopped)")
+            if unblock_profile(profile_dir):
+                print(f"[frank] {profile_dir.name}: tool lists valid, park cleared, gateway may start")
         except Exception as exc:  # one broken profile must not take the others down with it
             failed += 1
             try:
