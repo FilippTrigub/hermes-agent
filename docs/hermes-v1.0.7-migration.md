@@ -43,8 +43,10 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 | Chat owner and identity | The user key joins the chat session id (`_derive_chat_session_id`), and the first binding of each API session records it as the owner in `state_meta` (`frank.session.owner.v1.<id>`, `persistence/sqlite/authority/_binding_api.py`). No schema change. |
 | User id to frank-ingest | Calls to the MCP server `frank-ingest` carry `_meta["quincy/session-key"]` (`tools/mcp/handlers.py`); the SOUL.md templates no longer ask the model for an id. Ported from production. |
 | Outage text | A failed Chat Completions turn sends no failure copy as its answer; it is logged (`gateway/platforms/api_server_openai_routes.py`). |
-| Tool lists fail closed | `profile_policy.py` verifies every frank profile's tool lists at each start and parks a profile that fails, so its gateway stays down while the others start (SEC-5). |
+| Tool lists fail closed | `profile_policy.py` re-applies this release's tool lists at each start, then verifies every source of tools (toolsets, MCP servers, frank-ingest's allowlist, resources, prompts, events, plugins) and parks a profile that fails, so its gateway stays down while the others start; provisioning and refresh run the same check (SEC-5). |
 | Deploy check | `deploy-frank.yml` reports success only once every assistant's gateway answers an authenticated request, waiting up to 420 s (DEP-5). |
+| Deploy backups | The redeploy script keeps the newest three archives in `/opt/hermes-backups` (700) and removes a half-written one when the backup fails (DEP-6). Copy an archive off the VM to keep it longer. |
+| Session keys | `/frank/chat` refuses a `session_key` other than `web:<positive integer>` (API-7). |
 | Session search per user | Ported from production `3b6c817e669`: in a frank profile `session_search` reads only the active profile and only sessions whose lineage root carries the signed-in user's session key (`tools/frank_session_scope.py`, hook at the top of `session_search()`, contract SESS-5). v1.0.7's API binding overwrites `sessions.session_key` with its internal route, so the owner is a separate record written when the session is first bound (`frank.session.owner.v1.<id>` in `state_meta`), and the user's key reaches the turn beside the route (`bound_user_key()`). Sessions written before that have no owner and are never returned, unless an earlier release stamped that user's key on them. |
 | Read-only file tools | Both roles get `read_file` and `search_files` (new toolset `file_read` in `tools/toolsets.py`; `file` with `write_file` and `patch` stays forbidden). Under a frank profile both reach only `SOUL.md`, `workspace/`, `plans/`, `skills/` and `memories/` in that profile's own folder, and no secret-shaped file there (`tools/builtin/files/profile_confinement.py`, contracts FILE-1 to FILE-6). The limit keys on the profile name and refuses when it cannot be applied. Search runs ripgrep only over files already allowed, so no match, count or hint comes from a refused file. Telemetry schema v4 lists the new toolset name (upstream's test requires every toolset there). |
 | Kept as in v0.18.2 | Campaign tools offered directly instead of behind a search tool; 90 model calls per turn at most; no minutes-long wait when the model is down; no extra model call to name a conversation. Operators can override these in a profile. |
@@ -83,11 +85,11 @@ The image also grows, from 4.2 GB to 7.4 GB unpacked. The VM keeps two on a 29 G
 4. **Core system prompt.** Upstream rewrote it, so tone and length of answers can shift. Tests with a
    stub model cannot show this.
 
-5. **One chat per user.** Two users who open with the same message used to share one session. The
-   user's key is now part of the session id (SESS-1, SESS-6), so a conversation that was going on at
-   the cutover continues in place only if production had stamped it with its user's key (it has since
-   `3b6c817e669`); otherwise its next turn starts a new session of that user. The model still sees the
-   history the client sends.
+5. **One chat per user.** The user's key is part of the session id, exactly as in production since
+   `a5000218c00` (SESS-1, SESS-6), so those conversations continue in place across the cutover, every
+   one of a user's. A conversation production stamped with its user's key before that (since
+   `3b6c817e669`) continues under its older id; an unstamped one starts a new session of that user on
+   its next turn. The model still sees the history the client sends.
 6. **Session search per user.** An assistant finds only the signed-in user's own past conversations
    (SESS-5). Conversations from before production stamped user keys belong to nobody and are found by
    nobody (UPG-4).
@@ -136,7 +138,8 @@ The push is the cutover. The workflow builds the image, then on the VM stops the
 
 1. Merge into `frank-quincy-integration` and push.
 2. Find `FRANK_DEPLOY_OK <image> backup=<file>` in the workflow log. Without it, go to step 5.
-3. Copy that archive off the VM to storage only the operator can read. It is the only way back.
+3. Copy that archive off the VM to storage only the operator can read. It is the only way back, and
+   the VM keeps only the newest three.
 4. Wait until every assistant answers. `/health` comes first; allow several minutes.
 
 ### 4. Go/no-go
