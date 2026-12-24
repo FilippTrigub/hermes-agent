@@ -26,6 +26,7 @@ turn costs. They are written only where the key is absent, so an operator's edit
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -279,6 +280,18 @@ def _set_desired_state(profile_dir: Path, desired: str) -> None:
     atomic_json_write(state_file, {**data, "desired_state": desired}, indent=None, separators=(",", ":"))
 
 
+# Frank's own record that it set desired_state to stopped: a later passing verification restores
+# running only for a stop frank made, even when the marker it would have written was an operator's.
+_STOP_NOTE = ".frank-policy-stopped"
+
+
+def _write_atomically(path: Path, text: str) -> None:
+    """Whole or not at all: a crash must not leave an empty marker, which reads as an operator's park."""
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def block_profile(profile_dir: Path, reason: str) -> None:
     """Keep the profile's gateway from starting: parked for the host, stopped for its own slot."""
     from hermes_cli.profiles import parked_marker_path
@@ -293,23 +306,41 @@ def block_profile(profile_dir: Path, reason: str) -> None:
     # An operator's park stays exactly as written: overwriting it with frank's text would let the next
     # passing verification lift it (unblock_profile removes only frank's own markers).
     if existing is None or existing.startswith(_BLOCK_PREFIX):
-        marker.write_text(f"{_BLOCK_PREFIX} {reason}\n", encoding="utf-8")
+        _write_atomically(marker, f"{_BLOCK_PREFIX} {reason}\n")
+    _write_atomically(profile_dir / _STOP_NOTE, f"{reason}\n")
     _set_desired_state(profile_dir, "stopped")
 
 
-def unblock_profile(profile_dir: Path) -> bool:
-    """Lift a block this module set (and nothing an operator set); True when it did."""
+def unblock_profile(profile_dir: Path) -> str:
+    """Lift a block this module set, and nothing an operator set. Returns ``lifted``, ``parked``
+    (an operator's marker stays), ``stopped`` (desired_state stopped by someone else) or ``""``."""
     from hermes_cli.profiles import parked_marker_path
 
-    marker = parked_marker_path(profile_dir)
+    marker, note = parked_marker_path(profile_dir), profile_dir / _STOP_NOTE
     try:
-        if not marker.read_text(encoding="utf-8").startswith(_BLOCK_PREFIX):
-            return False
-    except (FileNotFoundError, UnicodeDecodeError):
-        return False
-    marker.unlink()
+        text = marker.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = None
+    except (OSError, UnicodeDecodeError):
+        return "parked"
+    if text is not None and not text.startswith(_BLOCK_PREFIX):
+        return "parked"
+    if text is None and not note.exists():
+        state = _read_desired_state(profile_dir)
+        return "stopped" if state == "stopped" else ""
+    if text is not None:
+        marker.unlink()
+    note.unlink(missing_ok=True)
     _set_desired_state(profile_dir, "running")
-    return True
+    return "lifted"
+
+
+def _read_desired_state(profile_dir: Path) -> Any:
+    try:
+        data = json.loads((profile_dir / "gateway_state.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data.get("desired_state") if isinstance(data, dict) else None
 
 
 def main() -> int:
@@ -328,8 +359,11 @@ def main() -> int:
             verify_tool_lists(profile_dir)
             if updates:
                 print(f"[frank] {profile_dir.name}: set {', '.join(sorted(updates))}")
-            if unblock_profile(profile_dir):
+            lifted = unblock_profile(profile_dir)
+            if lifted == "lifted":
                 print(f"[frank] {profile_dir.name}: tool lists valid again, gateway may start")
+            elif lifted == "stopped":
+                print(f"[frank] {profile_dir.name}: valid, but stopped by its own state (desired_state: stopped)")
         except Exception as exc:  # one broken profile must not take the others down with it
             failed += 1
             try:

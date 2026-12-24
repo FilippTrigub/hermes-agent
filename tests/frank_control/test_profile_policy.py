@@ -1,5 +1,6 @@
 """Settings applied to every Frank profile at each container start (frank_control/profile_policy.py)."""
 import stat
+from pathlib import Path
 
 import hermes_yaml as yaml  # the repo's own YAML (ruamel); PyYAML is not in the dev environment
 
@@ -307,3 +308,39 @@ def test_a_failing_verify_keeps_an_operators_park_and_never_lifts_it(home):
     _edit(profile, lambda c: c["mcp_servers"].pop("other"))
     assert main() == 0
     assert (profile / "gateway.parked").read_text() == "operator: maintenance\n"
+
+
+def test_a_profile_frank_stopped_under_an_operators_park_starts_once_both_are_resolved(home, capsys):
+    profile = _valid(home)
+    (profile / "gateway.parked").write_text("operator: maintenance\n")
+    _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
+    assert main() == 1 and _blocked(profile)
+    # The operator lifts the park and the lists are fixed: frank's own stop is undone.
+    (profile / "gateway.parked").unlink()
+    _edit(profile, lambda c: c["mcp_servers"].pop("other"))
+    assert main() == 0
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
+    assert "valid again" in capsys.readouterr().out
+    assert main() == 0  # nothing left over to undo
+
+
+def test_an_operators_own_stop_is_left_alone_and_logged(home, capsys):
+    profile = _valid(home)
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+    assert main() == 0
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "stopped"
+    out = capsys.readouterr().out
+    assert out.count("stopped by its own state") == 1 and profile.name in out
+
+
+def test_frank_writes_its_marker_whole_or_not_at_all(home, monkeypatch):
+    """An empty marker would read as an operator's park; the write goes through a temp file and os.replace."""
+    import os
+    profile = _valid(home)
+    replaced = []
+    real_replace = os.replace
+    monkeypatch.setattr(profile_policy.os, "replace", lambda a, b: replaced.append(Path(b).name) or real_replace(a, b))
+    _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
+    assert main() == 1
+    assert "gateway.parked" in replaced
+    assert (profile / "gateway.parked").read_text().startswith("frank: tool lists could not be applied:")
