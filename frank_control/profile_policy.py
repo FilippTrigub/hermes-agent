@@ -166,6 +166,21 @@ _MANAGED_TOOL_KEYS = ("mcp_servers", "plugins", "platform_toolsets", "toolsets",
                       "curator")
 
 
+def _verify_no_added_code(config: Any) -> None:
+    """Keys that add tools or run code whatever the toolset allowlist says: a context engine plugin
+    (its own toolset), an external memory provider (its tools) and shell hooks."""
+    from agent.memory_provider import is_core_memory_provider
+    from plugins.context_engine import BUILTIN_ENGINE, configured_engine
+
+    if configured_engine(config) != BUILTIN_ENGINE:
+        raise ToolListError("context.engine selects a plugin engine, which adds tools")
+    provider = _lookup(config, "memory.provider")
+    if provider is not _ABSENT and not is_core_memory_provider(provider):
+        raise ToolListError("memory.provider selects an external provider, which adds tools")
+    if _lookup(config, "hooks") not in (_ABSENT, None, {}, []):
+        raise ToolListError("hooks are set, which run shell commands")
+
+
 def _verify_managed_layer() -> None:
     from hermes_cli import managed_scope
 
@@ -173,6 +188,10 @@ def _verify_managed_layer() -> None:
     pinned = [key for key in _MANAGED_TOOL_KEYS if _lookup(managed, key) is not _ABSENT]
     if pinned:
         raise ToolListError(f"the managed config sets {', '.join(pinned)}, which frank profiles must own")
+    try:  # context.engine, memory.provider, hooks: refused there too unless left at their defaults
+        _verify_no_added_code(managed)
+    except ToolListError as exc:
+        raise ToolListError(f"the managed config: {exc}") from exc
 
 
 def verify_tool_lists(profile_dir: Path) -> None:
@@ -215,6 +234,7 @@ def verify_tool_lists(profile_dir: Path) -> None:
         raise ToolListError(f"plugins.enabled names plugins, which can add tools: {plugins!r}")
     if _lookup(config, "curator.enabled") is not False:
         raise ToolListError("curator.enabled is not false (the curator writes into skills/)")
+    _verify_no_added_code(config)
     _verify_managed_layer()
 
 

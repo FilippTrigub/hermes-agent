@@ -228,3 +228,42 @@ def test_an_unreadable_managed_layer_stops_every_assistant(home, monkeypatch):
         raise ValueError("managed config.yaml does not parse")
     monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config", broken)
     assert main() == 1 and _blocked(profile)
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda c: c.update({"context": {"engine": "lcm"}}), id="context-engine"),
+    pytest.param(lambda c: c.update({"memory": {"provider": "honcho"}}), id="memory-provider"),
+    pytest.param(lambda c: c.update({"hooks": {"post_tool_call": [{"command": "/bin/true"}]}}), id="shell-hooks"),
+])
+def test_a_key_that_adds_tools_or_code_does_not_start(home, change):
+    profile = _valid(home)
+    _edit(profile, change)
+    assert main() == 1
+    assert _blocked(profile)
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda c: c.update({"context": {"engine": "default"}}), id="context-engine-default"),
+    pytest.param(lambda c: c.update({"memory": {"provider": ""}}), id="memory-provider-builtin"),
+    pytest.param(lambda c: c.update({"hooks": {}}), id="no-hooks"),
+])
+def test_the_defaults_of_those_keys_are_fine(home, change):
+    profile = _valid(home)
+    _edit(profile, change)
+    assert main() == 0 and not _blocked(profile)
+
+
+@pytest.mark.parametrize("managed", [{"context": {"engine": "lcm"}}, {"memory": {"provider": "honcho"}},
+                                     {"hooks": {"post_tool_call": [{"command": "/bin/true"}]}}],
+                         ids=["context-engine", "memory-provider", "hooks"])
+def test_a_managed_layer_that_adds_tools_or_code_stops_every_assistant(home, monkeypatch, managed):
+    profile = _valid(home)
+    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config", lambda **kw: managed)
+    assert main() == 1 and _blocked(profile)
+
+
+def test_a_managed_layer_that_keeps_those_keys_at_their_defaults_is_fine(home, monkeypatch):
+    profile = _valid(home)
+    monkeypatch.setattr("hermes_cli.managed_scope.load_managed_config",
+                        lambda **kw: {"context": {"engine": "compressor"}, "memory": {"provider": "builtin"}})
+    assert main() == 0 and not _blocked(profile)
