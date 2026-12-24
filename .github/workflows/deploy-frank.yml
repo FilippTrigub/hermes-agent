@@ -105,16 +105,15 @@ jobs:
 
           # A job cancelled mid-backup leaves its half-written archive behind. Removed while the old
           # container still runs, so a failure here cannot leave it stopped.
-          mkdir -p -m 700 /opt/hermes-backups
-          find /opt/hermes-backups -maxdepth 1 -name '*.partial' -type f -delete
+          BACKUP_DIR=/opt/hermes-backups
+          mkdir -p -m 700 "$BACKUP_DIR"
+          find "$BACKUP_DIR" -maxdepth 1 -name '*.partial' -type f -delete
           docker stop quincy-hermes
 
           # A newer Hermes upgrades every profile's state.db in place and an older one cannot read
           # it afterwards, so the previous image is only a rollback together with this archive.
           # It holds API keys and conversations: root-only and on the VM. The newest three archives
           # are kept (this one included) so the disk cannot fill; copy one off the VM to keep it longer.
-          BACKUP_DIR=/opt/hermes-backups
-          mkdir -p -m 700 "$BACKUP_DIR"
           chmod 700 "$BACKUP_DIR"
           BACKUP="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${RUNNING##*:}.tgz"
           if ! (umask 077; tar -C /opt/hermes-data -czf "$BACKUP.partial" .); then
