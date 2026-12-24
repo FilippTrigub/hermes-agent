@@ -60,3 +60,10 @@ def test_an_answer_cut_short_by_length_still_arrives():
 
 def test_a_normal_answer_without_deltas_still_arrives():
     assert _stream({"final_response": "the answer", "completed": True}) == ("the answer", "stop")
+
+
+def test_model_text_of_a_turn_cut_short_by_an_error_still_arrives():
+    """Only a failed turn's copy is withheld; partial model text is the model's own words."""
+    text, finish = _stream({"final_response": "the model's half answer", "completed": False, "partial": True,
+                            "failed": False, "error": "connection dropped"})
+    assert text == "the model's half answer" and finish == "error"

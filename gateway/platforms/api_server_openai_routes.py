@@ -1052,7 +1052,7 @@ class OpenAICompatRoutesMixin:
             err_msg = _redact_api_error_text(err_msg)
         budget_exhausted = _budget_exhausted(result)
         finish_reason = _finish_reason(completed, is_partial, is_failed, err_msg, budget_exhausted=budget_exhausted)
-        if finish_reason == "error" and final_response:
+        if is_failed and final_response:
             # Frank: a failed turn's final_response is Hermes's failure copy, not an answer (see SSE path).
             _log_withheld_failure_text(completion_id, final_response)
             final_response = ""
@@ -1259,9 +1259,10 @@ class OpenAICompatRoutesMixin:
             # content) can return a final_response without firing any content delta; emit it
             # once so the client does not see an empty stream (#31449). Mirrors
             # _ResponsesStream.collect_result for /v1/responses.
-            if not content_sent and finish_reason == "error" and isinstance(result, dict):
+            if not content_sent and (is_failed or agent_error is not None) and isinstance(result, dict):
                 # Frank: a failed turn's final_response is Hermes's failure copy, not an answer; a client
                 # shows every content delta as the assistant's words. The finish chunk carries the error.
+                # Partial model text (``partial`` without ``failed``) is the model's own and still arrives.
                 _log_withheld_failure_text(completion_id, result.get("final_response"))
             elif not content_sent and not presentation_muted and isinstance(result, dict):
                 fallback_text = _resolve_media_to_data_urls(result.get("final_response") or "")
