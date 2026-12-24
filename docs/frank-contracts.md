@@ -12,7 +12,13 @@ in frank-ingest. `app.py` is `frank_control/app.py`, `client` is `lib/hermes-cli
 **Tests** are in `tests/frank_contracts/` and drive a real container, started like production, against
 a stub model and a stub MCP server. They use dummy keys and make no model calls.
 
+The old image is production: build it from the branch that deploys, `frank-quincy-integration`
+(`40beedc153` or later), so the upgrade contracts start from sessions production itself wrote, with
+its user keys and keyed session ids.
+
 ```
+git worktree add --detach ../frank-prod origin/frank-quincy-integration
+docker buildx build --load -t frank:old ../frank-prod
 docker buildx build --load -t frank:new .
 FRANK_IMAGE=frank:new FRANK_OLD_IMAGE=frank:old \
   python -m pytest tests/frank_contracts --confcutdir=tests/frank_contracts \

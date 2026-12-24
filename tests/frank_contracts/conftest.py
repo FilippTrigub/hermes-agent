@@ -1,7 +1,8 @@
 """Contract suite for the Frank deployment. See docs/frank-contracts.md for what each ID means.
 
     FRANK_IMAGE=<image> python -m pytest tests/frank_contracts --confcutdir=tests/frank_contracts
-    FRANK_OLD_IMAGE=<v0.18.2 image> adds the upgrade and rollback contracts.
+    FRANK_OLD_IMAGE=<production image, built from frank-quincy-integration> adds the upgrade,
+    rollback and deploy contracts.
 
 Needs docker, pytest and nothing from Hermes itself. No network call leaves the private docker
 network except what Hermes does on its own; the model and the MCP server are stubs.
