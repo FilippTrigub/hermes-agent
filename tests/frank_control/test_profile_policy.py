@@ -79,3 +79,87 @@ def test_boot_covers_frank_profiles_only_and_survives_a_broken_one(tmp_path, mon
     assert "frank-aaa-admin" in capsys.readouterr().err
     assert _config(good)["gateway"]["standalone"] is True
     assert "gateway" not in _config(other)
+
+
+# -- an assistant whose tool lists cannot be applied does not start ------------------------------
+
+import json  # noqa: E402
+
+import pytest  # noqa: E402
+
+from frank_control.app import ADMIN_TOOLS, VOLUNTEER_TOOLS  # noqa: E402
+
+
+def _valid(home, name="frank-ccc-volunteer", include=None):
+    tools = include if include is not None else (VOLUNTEER_TOOLS if name.endswith("volunteer") else ADMIN_TOOLS)
+    profile = _profile(home, name, model={"default": "m"},
+                       mcp_servers={"frank-ingest": {"url": "u", "tools": {"include": list(tools)}}})
+    (profile / "gateway_state.json").write_text(json.dumps({"gateway_state": "running", "desired_state": "running"}))
+    return profile
+
+
+def _blocked(profile) -> bool:
+    state = json.loads((profile / "gateway_state.json").read_text()) if (profile / "gateway_state.json").exists() else {}
+    return (profile / "gateway.parked").exists() and state.get("desired_state") == "stopped"
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: tmp_path)
+    return tmp_path
+
+
+def test_a_valid_profile_starts(home):
+    profile = _valid(home)
+    assert main() == 0
+    assert not _blocked(profile)
+
+
+def test_a_profile_without_config_does_not_start(home):
+    profile = home / "profiles" / "frank-ddd-admin"
+    profile.mkdir(parents=True)
+    (profile / "SOUL.md").write_text("x")
+    assert main() == 1
+    assert _blocked(profile)
+
+
+def test_an_unreadable_config_does_not_start(home):
+    profile = _valid(home)
+    (profile / "config.yaml").write_text("a: [unclosed")
+    assert main() == 1
+    assert _blocked(profile)
+
+
+@pytest.mark.parametrize("include", [None, [], ["get_my_lists", "run_pipeline"], ["query_voters"]])
+def test_a_campaign_tool_list_that_is_missing_or_names_a_tool_the_role_lacks_does_not_start(home, include):
+    profile = _valid(home, include=include or [])
+    if include is None:
+        cfg = _config(profile)
+        del cfg["mcp_servers"]["frank-ingest"]["tools"]
+        (profile / "config.yaml").write_text(yaml.safe_dump(cfg))
+    assert main() == 1
+    assert _blocked(profile)
+
+
+def test_a_toolset_hermes_does_not_know_stops_every_assistant(home, monkeypatch):
+    profile = _valid(home)
+    monkeypatch.setattr(profile_policy, "FRANK_PLATFORM_TOOLSETS", [*FRANK_PLATFORM_TOOLSETS, "no_such_toolset"])
+    assert main() == 1
+    assert _blocked(profile)
+
+
+def test_a_fixed_profile_starts_again_but_an_operator_stop_stays(home):
+    profile = _valid(home)
+    (profile / "config.yaml").write_text("a: [unclosed")
+    assert main() == 1 and _blocked(profile)
+    _valid_cfg = {"model": {"default": "m"}, "mcp_servers": {"frank-ingest": {"url": "u", "tools": {"include": list(VOLUNTEER_TOOLS)}}}}
+    (profile / "config.yaml").write_text(yaml.safe_dump(_valid_cfg))
+    assert main() == 0
+    assert not (profile / "gateway.parked").exists()
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
+
+    stopped = _valid(home, "frank-eee-admin")
+    (stopped / "gateway.parked").write_text("")
+    (stopped / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+    assert main() == 0
+    assert (stopped / "gateway.parked").exists()

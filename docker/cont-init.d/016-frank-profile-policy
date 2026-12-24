@@ -2,7 +2,9 @@
 # shellcheck shell=sh
 # Frank: bring every frank-* profile's config.yaml up to date before 02-reconcile-profiles reads
 # it. Without this, profiles created before v1.0.7 are adopted by the shared host gateway, nothing
-# listens on their ports and /frank/chat fails for them. See frank_control/profile_policy.py.
+# listens on their ports and /frank/chat fails for them. A profile whose tool lists are missing,
+# unreadable or name something they must not is parked and its gateway stays down; the others
+# start. See frank_control/profile_policy.py.
 
 # Runs as root: resolve commands from system directories only.
 PATH=/command:/usr/sbin:/usr/bin:/sbin:/bin

@@ -14,11 +14,18 @@ to False (which clears the key) and point ``/frank/chat`` at the shared listener
 
 **FRANK_PLATFORM_TOOLSETS** is a security boundary and is restored if anything changed it.
 
+**Tool lists fail closed.** After applying the policy, ``main`` verifies each profile's tool lists
+(``verify_tool_lists``). A profile whose config is missing or unreadable, or whose lists name a
+toolset Hermes does not know or a campaign tool the role lacks, is parked and its gateway stays
+down (``block_profile``); the other profiles start. A block this module set is lifted at the next
+start once the lists are valid again.
+
 **DEFAULTS** pin what v0.18.2 did where v1.0.7's default would change what a user sees or what a
 turn costs. They are written only where the key is absent, so an operator's edit wins.
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 from typing import Any
@@ -120,21 +127,108 @@ def apply_profile_policy(profile_dir: Path) -> dict[str, Any]:
     return updates
 
 
+class ToolListError(Exception):
+    """A frank profile's tool lists are missing, unreadable or name something they must not."""
+
+
+def verify_tool_lists(profile_dir: Path) -> None:
+    """Raise ``ToolListError`` unless the profile's tool lists are exactly what a frank assistant may
+    run with: the toolset allowlist, every name in it a toolset this Hermes knows, ``connections``
+    declined, and a frank-ingest MCP allowlist naming only campaign tools of the profile's role."""
+    from frank_control.app import ADMIN_TOOLS, VOLUNTEER_TOOLS
+    from hermes_cli.config import read_user_config_raw
+    from tools.toolsets import validate_toolset
+
+    config = read_user_config_raw(profile_dir / "config.yaml")
+    if not isinstance(config, dict) or not config:
+        raise ToolListError("config.yaml is empty or not a mapping")
+    toolsets = _lookup(config, "platform_toolsets.api_server")
+    if toolsets != FRANK_PLATFORM_TOOLSETS:
+        raise ToolListError(f"platform_toolsets.api_server is {toolsets!r}, not {FRANK_PLATFORM_TOOLSETS!r}")
+    unknown = [name for name in toolsets if not validate_toolset(name)]
+    if unknown:
+        raise ToolListError(f"platform_toolsets.api_server names unknown toolsets: {', '.join(unknown)}")
+    disabled = _lookup(config, "agent.disabled_toolsets")
+    if not isinstance(disabled, list) or not set(DISABLED_TOOLSETS) <= set(disabled):
+        raise ToolListError(f"agent.disabled_toolsets does not decline {', '.join(DISABLED_TOOLSETS)}")
+    include = _lookup(config, "mcp_servers.frank-ingest.tools.include")
+    if not isinstance(include, list) or not include:
+        raise ToolListError("mcp_servers.frank-ingest.tools.include is missing or empty")
+    role_tools = ADMIN_TOOLS if profile_dir.name.endswith("-admin") else VOLUNTEER_TOOLS
+    foreign = [name for name in include if name not in role_tools]
+    if foreign:
+        raise ToolListError(f"mcp_servers.frank-ingest.tools.include names tools this role lacks: {', '.join(map(str, foreign))}")
+
+
+# Upstream's own operator stop: a ``gateway.parked`` marker keeps the host multiplexer off the profile
+# and ``desired_state: stopped`` keeps its standalone slot down at boot (hermes_cli/container_boot.py).
+# The marker's text says frank set it, so only a block frank made is lifted again.
+_BLOCK_PREFIX = "frank: tool lists could not be applied:"
+
+
+def _set_desired_state(profile_dir: Path, desired: str) -> None:
+    from utils import atomic_json_write
+
+    state_file = profile_dir / "gateway_state.json"
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError):
+        data = {}  # unreadable: replaced, since the slot must not boot from it
+    data = data if isinstance(data, dict) else {}
+    atomic_json_write(state_file, {**data, "desired_state": desired}, indent=None, separators=(",", ":"))
+
+
+def block_profile(profile_dir: Path, reason: str) -> None:
+    """Keep the profile's gateway from starting: parked for the host, stopped for its own slot."""
+    from hermes_cli.profiles import parked_marker_path
+
+    parked_marker_path(profile_dir).write_text(f"{_BLOCK_PREFIX} {reason}\n", encoding="utf-8")
+    _set_desired_state(profile_dir, "stopped")
+
+
+def unblock_profile(profile_dir: Path) -> bool:
+    """Lift a block this module set (and nothing an operator set); True when it did."""
+    from hermes_cli.profiles import parked_marker_path
+
+    marker = parked_marker_path(profile_dir)
+    try:
+        if not marker.read_text(encoding="utf-8").startswith(_BLOCK_PREFIX):
+            return False
+    except (FileNotFoundError, UnicodeDecodeError):
+        return False
+    marker.unlink()
+    _set_desired_state(profile_dir, "running")
+    return True
+
+
 def main() -> int:
+    """Apply and verify the policy of every frank profile. A profile that fails either is blocked
+    from starting (see ``block_profile``); the others carry on. Exit status 1 when any failed."""
     from hermes_constants import get_hermes_home
 
     failed = 0
     for profile_dir in sorted((get_hermes_home() / "profiles").glob("frank-*")):
-        if not _FRANK_PROFILE_RE.match(profile_dir.name) or not (profile_dir / "config.yaml").is_file():
+        if not _FRANK_PROFILE_RE.match(profile_dir.name) or not profile_dir.is_dir():
             continue
         try:
+            if not (profile_dir / "config.yaml").is_file():
+                raise ToolListError("config.yaml is missing")
             updates = apply_profile_policy(profile_dir)
+            verify_tool_lists(profile_dir)
             if updates:
                 print(f"[frank] {profile_dir.name}: set {', '.join(sorted(updates))}")
-        except Exception as exc:  # one unreadable profile must not take the others down with it
+            if unblock_profile(profile_dir):
+                print(f"[frank] {profile_dir.name}: tool lists valid again, gateway may start")
+        except Exception as exc:  # one broken profile must not take the others down with it
             failed += 1
-            print(f"[frank] ERROR {profile_dir.name}: profile policy not applied, its chat may be down: {exc}",
-                  file=sys.stderr)
+            try:
+                block_profile(profile_dir, str(exc))
+                outcome = "its gateway will not start"
+            except Exception as block_exc:
+                outcome = f"and blocking it failed too ({block_exc}); check it by hand"
+            print(f"[frank] ERROR {profile_dir.name}: tool lists not applied, {outcome}: {exc}", file=sys.stderr)
     return 1 if failed else 0
 
 

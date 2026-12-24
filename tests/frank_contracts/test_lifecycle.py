@@ -118,3 +118,25 @@ def test_campaign_tools_stay_offered_long_after_boot(ready):
         names = {n.rsplit("__", 1)[-1] for n in tool_names(ready.model_calls(f"turn{i}x")[-1])}
         assert {"get_my_lists", "get_list_voters", "submit_result"} <= names, f"turn {i}: {names}"
         time.sleep(5)
+
+
+@pytest.mark.contract("SEC-5")
+def test_an_assistant_whose_tool_lists_cannot_be_applied_does_not_start(ready):
+    """A campaign allowlist naming a tool the role lacks: that assistant stays down, the other runs."""
+    name = "frank-camp-a-volunteer"
+    ready.py(f"import yaml; p='/opt/data/profiles/{name}/config.yaml'; c=yaml.safe_load(open(p))\n"
+             "c['mcp_servers']['frank-ingest']['tools']['include'].append('distribute_lists')\n"
+             "open(p,'w').write(yaml.safe_dump(c))")
+    ready.sh(f"chown hermes:hermes /opt/data/profiles/{name}/config.yaml")
+    ready.restart()
+    assert ready.chat_when_ready("camp-a", "admin", "SAY:admin up", timeout=120).text == "admin up"
+    assert "tool lists not applied" in docker("logs", ready.name)
+    import time
+    time.sleep(20)
+    assert gateway_pid(ready, "volunteer") is None
+    reply = ready.chat("camp-a", "volunteer", "SAY:should not answer")
+    assert reply.text == ""
+    # Fixed by a refresh plus a restart, it starts again.
+    ready.provision("camp-a", refresh=True)
+    ready.restart()
+    assert ready.chat_when_ready("camp-a", "volunteer", "SAY:volunteer up", timeout=180).text == "volunteer up"
