@@ -356,8 +356,13 @@ def main() -> int:
             verify_tool_lists(profile_dir)
             if updates:
                 print(f"[frank] {profile_dir.name}: set {', '.join(sorted(updates))}")
-            if unblock_profile(profile_dir):
-                print(f"[frank] {profile_dir.name}: tool lists valid, set to running and any park cleared")
+            try:
+                if unblock_profile(profile_dir):
+                    print(f"[frank] {profile_dir.name}: tool lists valid, set to running and any park cleared")
+            except Exception as unpark_exc:  # valid lists, but it stays parked: fail closed
+                failed += 1
+                print(f"[frank] ERROR {profile_dir.name}: tool lists valid but it could not be unparked, "
+                      f"it stays parked: {unpark_exc}", flush=True)
         except Exception as exc:  # one broken profile must not take the others down with it
             failed += 1
             try:

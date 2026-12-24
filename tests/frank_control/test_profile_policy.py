@@ -417,3 +417,18 @@ def test_a_failed_replace_leaves_no_temp_file(home, monkeypatch):
     with pytest.raises(OSError):
         profile_policy._write_atomically(profile / "gateway.parked", "x")
     assert not list(profile.glob(".gateway.parked.*"))
+
+
+def test_a_failed_unpark_is_reported_as_such_and_the_profile_stays_parked(home, monkeypatch, capsys):
+    profile = _valid(home)
+    (profile / "gateway.parked").write_text("x")
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+
+    def broken(profile_dir):
+        raise OSError("state file is read-only")
+    monkeypatch.setattr(profile_policy, "unblock_profile", broken)
+    assert main() == 1
+    out = capsys.readouterr().out
+    assert "could not be unparked" in out and "state file is read-only" in out
+    assert "tool lists not applied" not in out
+    assert (profile / "gateway.parked").exists()
