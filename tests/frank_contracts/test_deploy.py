@@ -70,7 +70,7 @@ class Vm:
             '-C /data -czf - . > "$BACKUP.partial"'))
         path = self.tmp / "redeploy.sh"
         path.write_text(text)
-        done = subprocess.run(["bash", str(path), f"{self.repo}:{tag}"], capture_output=True, text=True, timeout=400)
+        done = subprocess.run(["bash", str(path), f"{self.repo}:{tag}"], capture_output=True, text=True, timeout=900)
         if done.returncode == 0:
             self.s.wait_healthy()
         return done
@@ -124,8 +124,29 @@ def test_the_real_deploy_script_upgrades_the_vm(vm):
     assert docker("port", vm.s.name, "8910") == f"127.0.0.1:{vm.port}"
     tags = set(docker("images", vm.repo, "--format", "{{.Tag}}").split())
     assert tags == {"old", "new"}
-    # DEP-5: the assistants work
-    assert vm.s.chat_when_ready("camp-a", "admin", "SAY:after", timeout=180).text == "after"
+    # DEP-5: the deploy reported success only once every assistant answered a request
+    assert "assistants answering: 2 of 2" in done.stdout
+    for role in ("admin", "volunteer"):
+        assert vm.s.chat("camp-a", role, "SAY:after").text == "after"
+
+
+def answer_check() -> str:
+    """The Python the deploy runs in the container to wait for every assistant."""
+    return re.search(r"<<'PY'\n(.*?)\nPY\n", script(), re.S).group(1) + "\n"
+
+
+@pytest.mark.contract("DEP-5")
+def test_the_deploy_fails_while_an_assistant_does_not_answer(vm):
+    ghost = "/opt/data/profiles/frank-ghost-admin"
+    vm.s.sh(f"mkdir -p {ghost} && printf 'API_SERVER_PORT=28999\\nAPI_SERVER_KEY=x\\n' > {ghost}/.env")
+    try:
+        done = subprocess.run(["docker", "exec", "-i", vm.s.name, "/opt/hermes/.venv/bin/python", "-", "10"],
+                              input=answer_check(), capture_output=True, text=True, timeout=60)
+    finally:
+        vm.s.sh(f"rm -r {ghost}")
+    assert done.returncode != 0
+    assert "not answering: frank-ghost-admin" in done.stdout
+    assert "API_SERVER_KEY" not in done.stdout + done.stderr
 
 
 @pytest.mark.contract("DEP-6", "RB-1")

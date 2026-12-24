@@ -134,14 +134,58 @@ jobs:
             "$IMAGE" gateway run
           set -x
 
+          HEALTHY=
           for _ in $(seq 60); do
             if curl -fsS -m 3 http://127.0.0.1:8910/health; then
-              echo "FRANK_DEPLOY_OK $IMAGE backup=$BACKUP"
-              exit 0
+              HEALTHY=1
+              break
             fi
             sleep 3
           done
-          echo "FRANK_DEPLOY_FAILED: no /health from $IMAGE; roll back with $RUNNING and $BACKUP"
+          if [ -z "$HEALTHY" ]; then
+            echo "FRANK_DEPLOY_FAILED: no /health from $IMAGE; roll back with $RUNNING and $BACKUP"
+            exit 1
+          fi
+
+          # /health is frank-control alone. Wait until every assistant's own gateway answers an
+          # authenticated request with its own key: twelve took up to 336 s to come back at 2 CPUs.
+          # Runs inside the container, where the gateways listen; prints profile names only.
+          if docker exec -i quincy-hermes /opt/hermes/.venv/bin/python - 420 <<'PY'
+          import json, sys, time, urllib.request
+          from pathlib import Path
+
+          deadline = time.monotonic() + int(sys.argv[1])
+
+
+          def answers(profile):
+              try:
+                  env = dict(line.split("=", 1) for line in (profile / ".env").read_text().splitlines()
+                             if "=" in line and not line.startswith("#"))
+                  request = urllib.request.Request(
+                      f"http://127.0.0.1:{env['API_SERVER_PORT'].strip()}/v1/models",
+                      headers={"Authorization": "Bearer " + env["API_SERVER_KEY"].strip()})
+                  with urllib.request.urlopen(request, timeout=5) as response:
+                      return response.status == 200 and "data" in json.load(response)
+              except Exception:
+                  return False
+
+
+          pending = sorted(p for p in Path("/opt/data/profiles").glob("frank-*") if (p / ".env").is_file())
+          total = len(pending)
+          while pending and time.monotonic() < deadline:
+              pending = [p for p in pending if not answers(p)]
+              if pending:
+                  time.sleep(5)
+          print(f"assistants answering: {total - len(pending)} of {total}")
+          if pending:
+              print("not answering: " + " ".join(p.name for p in pending))
+              sys.exit(1)
+          PY
+          then
+            echo "FRANK_DEPLOY_OK $IMAGE backup=$BACKUP"
+            exit 0
+          fi
+          echo "FRANK_DEPLOY_FAILED: not every assistant answers on $IMAGE; roll back with $RUNNING and $BACKUP"
           exit 1
           SCRIPT
 
