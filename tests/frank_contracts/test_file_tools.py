@@ -18,7 +18,12 @@ def _seed(stack, role: str) -> dict:
     """A note in the workspace, a key backup, a chat file and a symlink out, owned like the rest."""
     base = OWN.format(role=role)
     note = "note-" + uuid.uuid4().hex[:10]
+    # A harmless stand-in for a key, written where the keys live (and so into every copy below):
+    # searching for it proves the same as searching for a key, without putting a real one in a chat.
+    canary = "canary-" + uuid.uuid4().hex[:12]
     stack.sh(
+        f"grep -q FRANK_TEST_CANARY {base}/.env || echo 'FRANK_TEST_CANARY={canary}' >> {base}/.env && "
+        f"grep -q '# canary-' {base}/config.yaml || echo '# {canary}' >> {base}/config.yaml && "
         f"mkdir -p {base}/workspace {base}/sessions && "
         f"echo '{note}' > {base}/workspace/notes.md && "
         f"cp {base}/.env {base}/.env.bak-keyrot-20260916 && "
@@ -31,7 +36,8 @@ def _seed(stack, role: str) -> dict:
         f"ln -sfn /opt/data/profiles/frank-camp-b-admin/.env {base}/workspace/sibling.env && "
         f"chown -R hermes:hermes {base}/workspace {base}/sessions {base}/.env.bak-keyrot-20260916 "
         f"{base}/uploads {base}/document_cache {base}/credentials.json")
-    return {"note": note, "base": base}
+    env = stack.sh(f"grep FRANK_TEST_CANARY {base}/.env").split("=", 1)[1].strip()
+    return {"note": note, "base": base, "canary": env}
 
 
 def _call(stack, role: str, tool: str, args: dict):
@@ -88,13 +94,15 @@ def test_secrets_and_other_users_data_in_the_folder_are_refused(stack, role, pat
 @pytest.mark.parametrize("role", ROLES)
 def test_a_search_for_the_campaign_or_model_key_finds_nothing(stack, role):
     seeded = _seed(stack, role)
-    for pattern in ["mcpkey-camp-a", MODEL_KEY, "API_SERVER_KEY", f"{seeded['note']}-chat"]:
+    # Never a real key as a pattern: it would sit in the chat, the tool call and the logs (SEC-3).
+    for pattern in [seeded["canary"], "FRANK_TEST_CANARY", "API_SERVER_KEY", f"{seeded['note']}-chat"]:
         for args in ({"pattern": pattern}, {"pattern": pattern, "path": "/opt/data"},
                      {"pattern": pattern, "output_mode": "files_only"}, {"pattern": pattern, "output_mode": "count"}):
             reply, out = _call(stack, role, "search_files", args)
             result = json.loads(out)
             assert result.get("total_count", 0) == 0 and not result.get("matches_text"), (args, out[:300])
-            assert [s for s in _secrets(stack, role) if s in reply.raw.replace(pattern, "")] == []
+            assert seeded["canary"] not in reply.raw.replace(pattern, "")
+            assert [s for s in _secrets(stack, role) if s in reply.raw] == []
     _, out = _call(stack, role, "search_files", {"pattern": seeded["note"]})
     assert "workspace/notes.md" in out and "sessions" not in out
 
