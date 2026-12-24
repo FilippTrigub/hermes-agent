@@ -131,6 +131,7 @@ def test_an_assistant_whose_tool_lists_cannot_be_applied_does_not_start(ready):
     ready.restart()
     assert ready.chat_when_ready("camp-a", "admin", "SAY:admin up", timeout=120).text == "admin up"
     assert "tool lists not applied" in docker("logs", ready.name)
+    assert "names tools this role lacks: distribute_lists" in ready.sh(f"cat /opt/data/profiles/{name}/gateway.parked")
     import time
     time.sleep(20)
     assert gateway_pid(ready, "volunteer") is None

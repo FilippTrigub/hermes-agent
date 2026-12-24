@@ -228,7 +228,8 @@ def main() -> int:
                 outcome = "its gateway will not start"
             except Exception as block_exc:
                 outcome = f"and blocking it failed too ({block_exc}); check it by hand"
-            print(f"[frank] ERROR {profile_dir.name}: tool lists not applied, {outcome}: {exc}", file=sys.stderr)
+            # stdout: s6 shows a cont-init script's stdout in the container log; its stderr was not seen there.
+            print(f"[frank] ERROR {profile_dir.name}: tool lists not applied, {outcome}: {exc}", flush=True)
     return 1 if failed else 0
 
 

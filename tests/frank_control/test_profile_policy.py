@@ -76,7 +76,7 @@ def test_boot_covers_frank_profiles_only_and_survives_a_broken_one(tmp_path, mon
     (broken / "config.yaml").write_text("a: [unclosed")
     good, other = _profile(tmp_path, "frank-bbb-volunteer"), _profile(tmp_path, "personal")
     assert main() == 1
-    assert "frank-aaa-admin" in capsys.readouterr().err
+    assert "ERROR frank-aaa-admin" in capsys.readouterr().out
     assert _config(good)["gateway"]["standalone"] is True
     assert "gateway" not in _config(other)
 
