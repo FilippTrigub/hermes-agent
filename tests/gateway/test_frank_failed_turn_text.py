@@ -13,6 +13,17 @@ from unittest.mock import AsyncMock, MagicMock, patch
 COPY = "Azure Foundry returned a server error on all 3 attempts. Wait a minute and send /retry."
 
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _frank_profile(tmp_path, monkeypatch):
+    """The routes fail closed on incomplete turns in a frank profile (the API server's own home)."""
+    home = tmp_path / "profiles" / "frank-camp-a-volunteer"
+    home.mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+
 def _adapter():
     from gateway.config import PlatformConfig
     from gateway.platforms.api_server import APIServerAdapter
@@ -148,8 +159,27 @@ def test_a_completed_answer_without_deltas_still_arrives_in_both_paths():
     assert _answer_text(result, "cmpl-1") == "the answer"
 
 
-def test_partial_model_text_still_arrives_without_streaming():
+def test_an_incomplete_turn_without_a_marker_is_withheld_in_both_routes():
+    """Fail closed: e.g. "Codex app-server turn failed: ..." carries no failure marker."""
     from gateway.platforms.api_server_openai_routes import _answer_text
+    for result in ({"final_response": "the model's half answer", "completed": False, "partial": True,
+                    "error": "connection dropped"},
+                   {"final_response": "Codex app-server turn failed: boom. Fall back with `/model --runtime auto`.",
+                    "completed": False, "error": "boom"}):
+        assert _stream_with_deltas([], dict(result)) == ""
+        assert _answer_text(dict(result), "cmpl-1") == ""
+
+
+def test_model_text_cut_short_by_length_arrives_without_streaming():
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    result = {"final_response": "half an answer", "completed": False, "partial": True,
+              "error": "Response truncated by the provider"}
+    assert _answer_text(result, "cmpl-1") == "half an answer"
+
+
+def test_outside_a_frank_profile_upstream_keeps_partial_text(tmp_path, monkeypatch):
+    from gateway.platforms.api_server_openai_routes import _answer_text
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "plain"))
     result = {"final_response": "the model's half answer", "completed": False, "partial": True,
               "error": "connection dropped"}
     assert _answer_text(result, "cmpl-1") == "the model's half answer"

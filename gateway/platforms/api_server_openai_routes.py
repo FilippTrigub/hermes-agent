@@ -84,7 +84,30 @@ def _is_hermes_copy(result: Any) -> bool:
     if result.get("final_response") == result.get("error"):
         return True
     completed = bool(result.get("completed", True)) and not result.get("interrupted")
+    if not completed and _fails_closed():
+        return not _real_model_incomplete(result)
     return not completed and bool(result.get("failure_reason")) and not _budget_exhausted(result)
+
+
+def _fails_closed() -> bool:
+    """Frank: in a frank profile an incomplete turn's text is withheld unless it is known model text."""
+    try:
+        from hermes_constants import get_hermes_home
+        from tools.builtin.files.profile_confinement import FRANK_PROFILE_RE
+        return bool(FRANK_PROFILE_RE.match(get_hermes_home().name))
+    except Exception:
+        return True
+
+
+def _real_model_incomplete(result: dict) -> bool:
+    """Frank: the incomplete turns whose ``final_response`` is the model's own words: a real budget
+    summary, or model text cut short by length. Hermes's notices ("⚠️ **...**") never count."""
+    final = str(result.get("final_response") or "")
+    if result.get("hermes_copy") or "⚠️ **" in final or final == result.get("error"):
+        return False
+    if _budget_exhausted(result):
+        return True
+    return bool(result.get("partial")) and "truncat" in str(result.get("error") or "").lower()
 
 
 def _answer_text(result: Any, completion_id: str) -> str:
