@@ -38,6 +38,7 @@ duplicated in frank-ingest's own database.
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -45,6 +46,7 @@ import re
 import secrets
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -52,6 +54,9 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+from frank_control import profile_policy
+from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_policy
 
 logger = logging.getLogger("frank_control")
 
@@ -113,42 +118,13 @@ ADMIN_TOOLS = [
 ]
 VOLUNTEER_TOOLS = ["get_my_lists", "get_list_voters", "submit_result"]
 
-# The Hermes-side toolset allowlist, which is a different thing from the MCP
-# allowlists above and guards a much larger hole.
-#
-# Hermes resolves a profile's tools per *platform*. frank_control drives the
-# `api_server` platform (the OpenAI-compatible gateway that /frank/chat proxies
-# to), and when a profile's config.yaml has no `platform_toolsets` key at all,
-# hermes_cli/tools_config.py falls through to that platform's default toolset --
-# `hermes-api-server`, which grants `terminal`, `execute_code`, `write_file`,
-# `patch`, `delegate_task`, `cronjob` and full browser automation.
-#
-# Every campaign's profile directory lives on one shared VM, and each profile's
-# .env holds that campaign's MCP API key plus the Azure model key. So the
-# fall-through gave every campaign's assistant -- including the VOLUNTEER role,
-# the least-trusted user in the product -- a shell capable of reading every other
-# campaign's credentials. Hermes's own approval engine does not close this on
-# this path: register_gateway_notify is wired only in _handle_runs
-# (gateway/platforms/api_server.py), not in the _run_agent path that serves
-# /v1/chat/completions, so a gated call has nobody to prompt and soft-denies
-# into the model's context instead.
-#
-# These three are local-state only: no shell, no filesystem, no network egress,
-# no code execution. MCP servers are resolved separately from toolsets (see
-# include_default_mcp_servers in tools_config.py), so naming an explicit list
-# here does not disturb ADMIN_TOOLS/VOLUNTEER_TOOLS above -- verified live
-# before this went in.
-#
-# session_search reads past sessions. In a frank profile it is limited to the signed-in
-# user's own sessions in this profile: tools/frank_session_scope.py.
-FRANK_PLATFORM_TOOLSETS = ["memory", "todo", "session_search"]
-
+# FRANK_PLATFORM_TOOLSETS, the Hermes-side toolset allowlist, lives in profile_policy.py.
 # Toolset groups that must never resolve for a frank profile. Named here rather
 # than left implicit so the test has something to assert against, and so that a
 # future edit widening FRANK_PLATFORM_TOOLSETS fails loudly.
 FRANK_FORBIDDEN_TOOLSETS = frozenset({
     "terminal", "code_execution", "file", "browser",
-    "delegation", "cronjob", "skills", "web", "vision", "image_gen",
+    "delegation", "cronjob", "skills", "web", "vision", "image_gen", "connections",
 })
 
 
@@ -282,6 +258,7 @@ def _refresh_profile(profile_dir: Path, role: str, campaign_slug: str) -> None:
         save_config(cfg)
     finally:
         reset_hermes_home_override(token)
+    apply_profile_policy(profile_dir)
 
 
 def _write_mcp_and_model(
@@ -316,17 +293,25 @@ def _write_mcp_and_model(
         provider = os.environ.get("FRANK_MODEL_PROVIDER", "").strip()
         model = os.environ.get("FRANK_MODEL_NAME", "").strip()
         if provider and model:
-            from hermes_cli.web_server import (
-                _apply_main_model_assignment,
-                _normalize_main_model_assignment,
+            from hermes_cli.model_assignment import (
+                apply_main_model_assignment,
+                normalize_main_model_assignment,
             )
+            from hermes_cli.model_switch import ModelSwitchResult
 
             base_url = os.environ.get("FRANK_MODEL_BASE_URL", "")
             api_key = os.environ.get("FRANK_MODEL_API_KEY", "")
-            norm_provider, norm_model = _normalize_main_model_assignment(provider, model)
-            cfg["model"] = _apply_main_model_assignment(
-                cfg.get("model", {}), norm_provider, norm_model,
-                base_url=base_url, api_key=api_key,
+            norm_provider, norm_model = normalize_main_model_assignment(provider, model)
+            # Built by hand rather than through validated_main_model_selection: that probes the
+            # provider's catalog over the network, and provisioning must not depend on the model
+            # endpoint answering. The container's FRANK_MODEL_* values are the operator's word.
+            cfg["model"] = apply_main_model_assignment(
+                cfg.get("model", {}),
+                ModelSwitchResult(
+                    success=True, target_provider=norm_provider, new_model=norm_model,
+                    base_url=base_url.strip(),
+                ),
+                api_key=api_key,
             )
 
             # azure-foundry's own runtime credential resolver
@@ -345,6 +330,12 @@ def _write_mcp_and_model(
 
 
 def _start_gateway(profile_name: str) -> None:
+    # create_profile announces the new profile to the host gateway before its config.yaml says
+    # `gateway.standalone`, so the host may have adopted it; `gateway start` refuses a profile the
+    # host still lists. This rescan makes the host re-read the config and let go of it.
+    from hermes_cli.gateway_multiplex_served import notify_multiplexer_profiles_changed
+
+    notify_multiplexer_profiles_changed(profile_name)
     cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "start"]
     subprocess.run(
         cmd,
@@ -352,6 +343,64 @@ def _start_gateway(profile_name: str) -> None:
         env={**os.environ, "HERMES_NONINTERACTIVE": "1"},
         timeout=60,
     )
+
+
+def _stop_gateway(profile_name: str) -> bool:
+    """``hermes -p <profile> gateway stop``; False when it failed or hung."""
+    # --yes interrupts live turns: without it the stop refuses while a chat is in flight and no tty
+    # is attached, the normal case under traffic, and the gateway keeps serving.
+    cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "stop", "--yes"]
+    try:
+        done = subprocess.run(cmd, check=False, env={**os.environ, "HERMES_NONINTERACTIVE": "1"}, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0
+
+
+def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
+    """The container-start check, before a gateway runs on these lists (SEC-5): a profile whose tool
+    lists fail it is parked (and its running gateway stopped) and the request answers 500."""
+    from frank_control import profile_policy
+
+    try:
+        profile_policy.verify_tool_lists(profile_dir)
+    except Exception as exc:
+        logger.error("profile %s: tool lists not applied, its gateway will not run: %s", profile_dir.name, exc)
+        detail = f"profile {profile_dir.name}: tool lists could not be applied"
+        try:
+            profile_policy.block_profile(profile_dir, str(exc))
+        except Exception as block_exc:  # the stop below must still run
+            logger.error("profile %s: could not be parked: %s", profile_dir.name, block_exc)
+            detail += f"; it could not be parked ({block_exc})"
+        if running and not _stop_gateway(profile_dir.name):
+            logger.error("profile %s: its gateway could not be stopped and may still serve", profile_dir.name)
+            detail += "; its gateway could not be stopped and may still serve until restarted"
+        raise HTTPException(status_code=500, detail=detail) from exc
+
+
+# A v1 gateway takes 10 to 20 s to listen on the VM's two cores.
+_GATEWAY_LISTEN_TIMEOUT_S = 60.0
+
+
+async def _wait_until_listening(ports: list[int]) -> None:
+    """Return once every new gateway accepts connections, or after the timeout.
+
+    frank-ingest sends the first chat as soon as provisioning returns and gives up after six
+    attempts, 3 s apart, which a v1 gateway's start can outlast. This awaits, so other campaigns'
+    chats keep streaming. A timeout is not an error: the profiles exist and s6 keeps starting them.
+    """
+    deadline = time.monotonic() + _GATEWAY_LISTEN_TIMEOUT_S
+    for port in ports:
+        while True:
+            try:
+                _, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.close()
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    logger.warning("gateway on port %d is not listening yet", port)
+                    return
+                await asyncio.sleep(0.25)
 
 
 # ---------------------------------------------------------------------------
@@ -378,15 +427,24 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
 
     slug = _validate_slug(body.campaign_slug)
     created: dict[str, Any] = {}
+    restarted_ports: list[int] = []
     for role in _ROLES:
         name = _profile_name(slug, role)
         if profiles_mod.profile_exists(name):
             if body.refresh:
                 _refresh_profile(profiles_mod.get_profile_dir(name), role, slug)
+                _verify_or_block(profiles_mod.get_profile_dir(name), running=True)
+                # Passing, it counts as a start: any park is cleared and the gateway started. `gateway
+                # start` on a slot that is already up does nothing, so this also recovers a profile
+                # left stopped by a failed start or a crash right after an unpark.
+                profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
+                _start_gateway(name)
+                port = _read_env(profiles_mod.get_profile_dir(name)).get("API_SERVER_PORT")
+                if port and port.isdigit():
+                    restarted_ports.append(int(port))
                 created[role] = {"name": name, "already_existed": True, "refreshed": True}
             else:
                 created[role] = {"name": name, "already_existed": True}
-            # No _start_gateway here either way: the profile's gateway is already running.
             # Note a refresh is not fully live until that gateway is restarted if the tool
             # allowlist changed — see _refresh_profile. Prompt-only changes need nothing.
             continue
@@ -396,6 +454,7 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
             clone_from=None,
             clone_config=False,
             no_skills=True,
+            seed_model=False,  # the model comes from FRANK_MODEL_*, never from the root profile
             description=f"Frank campaign {slug} ({role})",
         )
         _write_soul(path, role, slug)
@@ -403,15 +462,20 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
         _write_mcp_and_model(
             path, mcp_url=body.mcp_url, mcp_api_key=body.mcp_api_key, tools_include=tools
         )
+        apply_profile_policy(path)
+        # Port and key first: a profile parked by the check below is complete, so the refresh or
+        # start that later finds its lists valid brings up a servable gateway.
         port = _allocate_port()
         _write_env(path, {
             "API_SERVER_HOST": "127.0.0.1",
             "API_SERVER_PORT": str(port),
             "API_SERVER_KEY": secrets.token_urlsafe(32),
         })
+        _verify_or_block(path, running=False)
         _start_gateway(name)
         created[role] = {"name": name, "already_existed": False, "port": port}
 
+    await _wait_until_listening([p["port"] for p in created.values() if "port" in p] + restarted_ports)
     return {"ok": True, "campaign_id": body.campaign_id, "profiles": created}
 
 
@@ -436,12 +500,21 @@ async def chat(payload: ChatRequest, request: Request):
     _check_auth(request)
     slug = _validate_slug(payload.campaign_slug)
     name = _profile_name(slug, payload.role)
+    # The key names whose chat this is, whose sessions search may read and which user frank-ingest
+    # attributes a campaign tool call to: only a signed-in user's ``web:<user id>`` passes.
+    from gateway.session_context import FRANK_USER_KEY_RE
+    if not FRANK_USER_KEY_RE.fullmatch(payload.session_key):
+        raise HTTPException(status_code=400, detail="invalid session_key")
 
     from hermes_cli import profiles as profiles_mod
 
     if not profiles_mod.profile_exists(name):
         raise HTTPException(status_code=404, detail=f"profile {name} not provisioned")
     profile_dir = profiles_mod.get_profile_dir(name)
+    # A parked profile (its tool lists could not be applied) is not served, even while a gateway
+    # that has not stopped yet would still answer.
+    if profiles_mod.profile_is_parked(profile_dir):
+        raise HTTPException(status_code=409, detail=f"profile {name} is parked")
     env = _read_env(profile_dir)
     port = env.get("API_SERVER_PORT")
     api_key = env.get("API_SERVER_KEY")

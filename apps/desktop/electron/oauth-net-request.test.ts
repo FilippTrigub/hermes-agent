@@ -5,7 +5,8 @@
  */
 
 import assert from 'node:assert/strict'
-import test from 'node:test'
+
+import { test } from 'vitest'
 
 import { serializeJsonBody, setJsonRequestHeaders } from './oauth-net-request'
 
@@ -20,7 +21,7 @@ test('serializeJsonBody JSON-encodes request bodies', () => {
 })
 
 test('setJsonRequestHeaders does not set Electron-restricted Content-Length', () => {
-  const headers = []
+  const headers: Array<[string, string]> = []
 
   const request = {
     setHeader(name, value) {

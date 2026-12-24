@@ -78,9 +78,14 @@ jobs:
           # arg parser doesn't split "-e VAR=VAL" back into two tokens;
           # confirmed live 2026-07-11, which briefly took frank-control
           # down after a test redeploy).
+          # Config.Env also lists what the running image itself bakes in (HERMES_PYTHON,
+          # HERMES_TUI_DIR, ...). Those are dropped: carried over, an old image's paths would
+          # override the new image's.
+          RUNNING="$(docker inspect quincy-hermes --format '{{.Config.Image}}')"
           mapfile -t ENV_VARS < <(
             docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' \
-              | grep -E '^(HERMES_|FRANK_)'
+              | grep -E '^(HERMES_|FRANK_)' \
+              | grep -vxFf <(docker image inspect "$RUNNING" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep .)
           )
           ENV_FLAGS=()
           for v in "${ENV_VARS[@]}"; do
@@ -92,13 +97,37 @@ jobs:
           # every later run-command as "in progress" until walinuxagent was restarted. So before
           # pulling, drop every quincy-hermes image except the running one: after this deploy the
           # VM holds the new image and the one before it, which stays for a rollback.
-          RUNNING="$(docker inspect quincy-hermes --format '{{.Config.Image}}')"
           docker images "${IMAGE%:*}" --format '{{.Repository}}:{{.Tag}}' \
             | grep -vxF "$RUNNING" \
             | xargs -r docker rmi || true
 
           docker pull "$IMAGE"
+
+          # A job cancelled mid-backup leaves its half-written archive behind. Removed while the old
+          # container still runs, so a failure here cannot leave it stopped.
+          BACKUP_DIR=/opt/hermes-backups
+          mkdir -p -m 700 "$BACKUP_DIR"
+          find "$BACKUP_DIR" -maxdepth 1 -name '*.partial' -type f -delete
           docker stop quincy-hermes
+
+          # A newer Hermes upgrades every profile's state.db in place and an older one cannot read
+          # it afterwards, so the previous image is only a rollback together with this archive.
+          # It holds API keys and conversations: root-only and on the VM. The newest three archives
+          # are kept (this one included) so the disk cannot fill; copy one off the VM to keep it longer.
+          chmod 700 "$BACKUP_DIR"
+          BACKUP="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${RUNNING##*:}.tgz"
+          if ! (umask 077; tar -C /opt/hermes-data -czf "$BACKUP.partial" .); then
+            rm -f "$BACKUP.partial"
+            docker start quincy-hermes
+            echo "FRANK_DEPLOY_FAILED: backup failed, previous container started again"
+            exit 1
+          fi
+          mv "$BACKUP.partial" "$BACKUP"
+          # Names start with the UTC time, so a reverse sort is newest first.
+          find "$BACKUP_DIR" -maxdepth 1 -name '*.tgz' -printf '%f\n' | sort -r | tail -n +4 \
+            | while read -r old; do rm -f "$BACKUP_DIR/$old"; done
+          du -sh "$BACKUP_DIR"
+
           docker rm quincy-hermes
 
           # Tracing OFF for this one command. ENV_FLAGS holds the container's real
@@ -113,6 +142,60 @@ jobs:
             "${ENV_FLAGS[@]}" \
             "$IMAGE" gateway run
           set -x
+
+          HEALTHY=
+          for _ in $(seq 60); do
+            if curl -fsS -m 3 http://127.0.0.1:8910/health; then
+              HEALTHY=1
+              break
+            fi
+            sleep 3
+          done
+          if [ -z "$HEALTHY" ]; then
+            echo "FRANK_DEPLOY_FAILED: no /health from $IMAGE; roll back with $RUNNING and $BACKUP"
+            exit 1
+          fi
+
+          # /health is frank-control alone. Wait until every assistant's own gateway answers an
+          # authenticated request with its own key: twelve took up to 336 s to come back at 2 CPUs.
+          # Runs inside the container, where the gateways listen; prints profile names only.
+          if docker exec -i quincy-hermes /opt/hermes/.venv/bin/python - 420 <<'PY'
+          import json, sys, time, urllib.request
+          from pathlib import Path
+
+          deadline = time.monotonic() + int(sys.argv[1])
+
+
+          def answers(profile):
+              try:
+                  env = dict(line.split("=", 1) for line in (profile / ".env").read_text().splitlines()
+                             if "=" in line and not line.startswith("#"))
+                  request = urllib.request.Request(
+                      f"http://127.0.0.1:{env['API_SERVER_PORT'].strip()}/v1/models",
+                      headers={"Authorization": "Bearer " + env["API_SERVER_KEY"].strip()})
+                  with urllib.request.urlopen(request, timeout=5) as response:
+                      return response.status == 200 and "data" in json.load(response)
+              except Exception:
+                  return False
+
+
+          pending = sorted(p for p in Path("/opt/data/profiles").glob("frank-*") if (p / ".env").is_file())
+          total = len(pending)
+          while pending and time.monotonic() < deadline:
+              pending = [p for p in pending if not answers(p)]
+              if pending:
+                  time.sleep(5)
+          print(f"assistants answering: {total - len(pending)} of {total}")
+          if pending:
+              print("not answering: " + " ".join(p.name for p in pending))
+              sys.exit(1)
+          PY
+          then
+            echo "FRANK_DEPLOY_OK $IMAGE backup=$BACKUP"
+            exit 0
+          fi
+          echo "FRANK_DEPLOY_FAILED: not every assistant answers on $IMAGE; roll back with $RUNNING and $BACKUP"
+          exit 1
           SCRIPT
 
           az vm run-command invoke \
@@ -120,4 +203,7 @@ jobs:
             --name ${{ env.VM_NAME }} \
             --command-id RunShellScript \
             --scripts @redeploy.sh \
-            --parameters "${{ env.IMAGE }}:${{ github.sha }}"
+            --parameters "${{ env.IMAGE }}:${{ github.sha }}" | tee result.json
+
+          # run-command reports success even when the script it ran failed.
+          grep -q FRANK_DEPLOY_OK result.json

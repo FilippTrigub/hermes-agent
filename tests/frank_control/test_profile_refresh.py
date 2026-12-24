@@ -10,7 +10,7 @@ The tests that matter here are the negative ones. A refresh that quietly rewrote
 hand out a new API_SERVER_PORT while the running gateway still listened on the old one, and one
 that rewrote the MCP header would burn a campaign key row on every call.
 """
-import yaml
+import hermes_yaml as yaml  # the repo's own YAML (ruamel); PyYAML is not in the dev environment
 
 from frank_control.app import (
     ADMIN_TOOLS,
@@ -78,6 +78,7 @@ def test_brings_the_tool_allowlist_up_to_date(tmp_path):
 
 def test_a_volunteer_profile_gets_the_volunteer_list(tmp_path):
     profile = _make_profile(tmp_path, with_toolsets=True)
+    profile = profile.rename(profile.with_name("frank-abc-volunteer"))  # the policy reads the role from the name
 
     _refresh_profile(profile, "volunteer", "acme-2026")
 

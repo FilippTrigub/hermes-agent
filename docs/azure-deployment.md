@@ -62,6 +62,10 @@ Details worth keeping:
 
 `deploy-frank.yml` (triggered on pushes to `frank-quincy-integration`): `docker buildx build --push` builds and pushes the image, then a step runs `az vm run-command invoke --command-id RunShellScript` against the VM. That remote script reads the **currently-running container's own** `HERMES_*`/`FRANK_*` env vars via `docker inspect`, then `docker pull`s the new image and recreates the container with the same env vars — so no secret values are ever passed through GitHub Actions. Requires the container to already be running (true after the one-off initial `docker run` below).
 
+Before recreating the container it archives `/opt/hermes-data` to `/opt/hermes-backups/<time>-<old tag>.tgz` with the container stopped, and afterwards it waits for `/health`; the job fails unless the script prints `FRANK_DEPLOY_OK`. Since Hermes v1.0.7 the previous image is a rollback **only together with that archive** (`docs/hermes-v1.0.7-migration.md`). The archives hold keys and conversations, and nothing deletes them.
+
+At every container start, `docker/cont-init.d/016-frank-profile-policy` brings the settings in `frank_control/profile_policy.py` into every `frank-*` profile, so a change there reaches existing campaigns with the next deploy.
+
 Two hazards are load-bearing in that script, both learned the hard way:
 
 - **Shell tracing must stay off around `docker run`.** The script runs under `set -euxo pipefail`, and `set -x` echoes the fully expanded command line — including `FRANK_PROVISION_SECRET` and `FRANK_MODEL_API_KEY` — to stderr, which `az vm run-command invoke` returns in its JSON and GitHub prints into the workflow log. **This repository is a public fork, so every run before 2026-09-15 published both values.** Both were rotated on 2026-09-15 and the `docker run` is now wrapped in `set +x` / `set -x`. Do not widen that window, and do not add tracing to any command that touches the env array.
