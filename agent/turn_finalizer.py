@@ -145,6 +145,9 @@ def _resolve_budget_fallback(
         api_call_count >= agent.max_iterations or agent.iteration_budget.remaining <= 0
     )
     preserved_verification_fallback = False
+    # Frank: whether this turn's final is Hermes's own budget fallback, decided here where it is
+    # produced (before any transform of the text) and read into the result as ``hermes_copy``.
+    agent._turn_hermes_copy = False
     if (
         final_response is None and budget_exhausted and not interrupted and not failed
         and str(_turn_exit_reason) in {"unknown", "budget_exhausted"}
@@ -175,6 +178,7 @@ def _resolve_budget_fallback(
             _summary_start = time.time()
             try:
                 final_response = agent._handle_max_iterations(messages, api_call_count)
+                agent._turn_hermes_copy = getattr(agent, "_runtime_copy_text", None) is not None
             except InterruptedError:
                 # The turn ends interrupted, so the pending interrupt message is returned
                 # for requeue instead of being cleared behind a fallback summary. A redirect
@@ -883,7 +887,7 @@ def finalize_turn(
         "response_reused": bool(final_response) and final_response == getattr(agent, "_reused_response_text", None),
         # Frank: the final is Hermes's own fallback text (the budget summary call gave nothing),
         # not the model's: a client must not show it as the assistant's answer.
-        "hermes_copy": bool(final_response) and final_response == getattr(agent, "_runtime_copy_text", None),
+        "hermes_copy": bool(final_response) and getattr(agent, "_turn_hermes_copy", False) is True,
         "model": agent.model,
         # requested_model / served_model: proxy-reported deployment or Hermes' own fallback route.
         **result_model_fields(agent),

@@ -201,3 +201,41 @@ def test_a_real_budget_summary_arrives_in_both_routes():
     from gateway.platforms.api_server_openai_routes import _answer_text
     assert _stream_with_deltas([], dict(BUDGET_SUMMARY)) == "Here is where I got to."
     assert _answer_text(dict(BUDGET_SUMMARY), "cmpl-1") == "Here is where I got to."
+
+
+def _budget_agent(summary, copy):
+    from types import SimpleNamespace
+
+    def handle(messages, api_call_count):
+        agent._runtime_copy_text = summary if copy else None
+        return summary
+    agent = SimpleNamespace(max_iterations=2, iteration_budget=SimpleNamespace(remaining=0), quiet_mode=True,
+                            _emit_diagnostic_status=lambda *a: None, _safe_print=lambda *a, **k: None,
+                            _handle_max_iterations=handle)
+    return agent
+
+
+@pytest.mark.parametrize("copy", [True, False])
+def test_the_budget_flag_is_set_where_the_fallback_is_resolved(copy):
+    """Set before the finalizer transforms the text, so a transform cannot unflag Hermes's copy."""
+    import logging
+    from agent.turn_finalizer import _resolve_budget_fallback
+    agent = _budget_agent("I reached the iteration limit and couldn't generate a summary." if copy else "Summary.", copy)
+    final, *_ = _resolve_budget_fallback(
+        agent, final_response=None, api_call_count=2, interrupted=False, failed=False, messages=[],
+        _turn_exit_reason="budget_exhausted", _pending_verification_response=None,
+        _pending_verification_response_previewed=False, logger=logging.getLogger("t"))
+    assert final and agent._turn_hermes_copy is copy
+
+
+def test_a_turn_that_never_hit_the_budget_is_not_flagged():
+    import logging
+    from agent.turn_finalizer import _resolve_budget_fallback
+    agent = _budget_agent("x", True)
+    agent._turn_hermes_copy = True  # left over from an earlier turn
+    agent.iteration_budget.remaining, agent.max_iterations = 5, 90
+    _resolve_budget_fallback(
+        agent, final_response="answer", api_call_count=1, interrupted=False, failed=False, messages=[],
+        _turn_exit_reason="completed", _pending_verification_response=None,
+        _pending_verification_response_previewed=False, logger=logging.getLogger("t"))
+    assert agent._turn_hermes_copy is False
