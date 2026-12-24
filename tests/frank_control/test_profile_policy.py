@@ -304,7 +304,7 @@ def test_any_park_marker_is_cleared_once_the_check_passes(home, capsys, marker):
     assert main() == 0
     assert not (profile / "gateway.parked").exists()
     assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
-    assert capsys.readouterr().out.count(f"{profile.name}: tool lists valid, park cleared") == 1
+    assert capsys.readouterr().out.count(f"{profile.name}: tool lists valid, set to running and any park cleared") == 1
 
 
 def test_a_failing_check_parks_and_stops_over_any_marker(home):
@@ -315,21 +315,22 @@ def test_a_failing_check_parks_and_stops_over_any_marker(home):
     assert (profile / "gateway.parked").read_text().startswith("frank: tool lists could not be applied:")
 
 
-def test_a_crash_right_after_the_marker_write_recovers_at_the_next_passing_start(home, monkeypatch):
+def test_a_crash_between_the_two_block_steps_recovers_at_the_next_passing_start(home, monkeypatch):
+    """stopped is written first; a crash before the marker leaves a stopped, valid-again profile."""
     profile = _valid(home)
     _edit(profile, lambda c: c["mcp_servers"].update({"other": {"url": "https://example.invalid/mcp"}}))
 
-    def crash(profile_dir, desired):
+    def crash(path, text):
         raise SystemExit("killed")
-    monkeypatch.setattr(profile_policy, "_set_desired_state", crash)
+    monkeypatch.setattr(profile_policy, "_write_atomically", crash)
     with pytest.raises(SystemExit):
         profile_policy.block_profile(profile, "x")
-    assert (profile / "gateway.parked").exists()
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "stopped"
+    assert not (profile / "gateway.parked").exists()
     monkeypatch.undo()
     monkeypatch.setattr("hermes_constants.get_hermes_home", lambda: home)
     _edit(profile, lambda c: c["mcp_servers"].pop("other"))
     assert main() == 0
-    assert not (profile / "gateway.parked").exists()
     assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
 
 
@@ -341,5 +342,78 @@ def test_the_marker_is_written_whole_fsynced_then_replaced(home, monkeypatch):
     monkeypatch.setattr(profile_policy.os, "fsync", lambda fd: calls.append("fsync") or real_fsync(fd))
     monkeypatch.setattr(profile_policy.os, "replace", lambda a, b: calls.append(("replace", Path(b).name)) or real_replace(a, b))
     profile_policy.block_profile(profile, "x")
-    assert calls[:2] == ["fsync", ("replace", "gateway.parked")]
+    at = calls.index(("replace", "gateway.parked"))
+    assert calls[at - 1] == "fsync"
+    assert not list(profile.glob(".gateway.parked.*"))
+
+
+# -- ordering: never a valid profile left down, never a failed one left up -------------------------
+
+def _state(profile):
+    return json.loads((profile / "gateway_state.json").read_text())["desired_state"]
+
+
+def test_a_valid_profile_stopped_without_a_marker_starts(home):
+    """E.g. a standalone `gateway stop` wrote stopped, or a crash came between the two steps."""
+    profile = _valid(home)
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+    assert main() == 0
+    assert _state(profile) == "running"
+
+
+def test_running_is_set_before_the_marker_goes(home, monkeypatch):
+    """A crash between the two steps must leave running set (the marker alone is cleared next time)."""
+    profile = _valid(home)
+    (profile / "gateway.parked").write_text("x")
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+    real_unlink = Path.unlink
+
+    def crash(self, *a, **k):
+        if self.name == "gateway.parked":
+            raise SystemExit("killed")
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", crash)
+    with pytest.raises(SystemExit):
+        profile_policy.unblock_profile(profile)
+    assert _state(profile) == "running"
+
+
+def test_stopped_is_set_even_when_the_marker_cannot_be_written(home, monkeypatch):
+    profile = _valid(home)
+
+    def cannot_write(path, text):
+        raise OSError("disk full")
+    monkeypatch.setattr(profile_policy, "_write_atomically", cannot_write)
+    with pytest.raises(OSError, match="marker"):
+        profile_policy.block_profile(profile, "x")
+    assert _state(profile) == "stopped"
+
+
+def test_the_marker_is_written_even_when_stopped_cannot_be(home, monkeypatch):
+    profile = _valid(home)
+
+    def cannot_set(profile_dir, desired):
+        raise OSError("read-only")
+    monkeypatch.setattr(profile_policy, "_set_desired_state", cannot_set)
+    with pytest.raises(OSError, match="desired_state"):
+        profile_policy.block_profile(profile, "x")
+    assert (profile / "gateway.parked").read_text().startswith("frank: tool lists could not be applied:")
+
+
+def test_a_marker_that_is_a_directory_is_removed_on_a_pass(home):
+    profile = _valid(home)
+    (profile / "gateway.parked" / "junk").mkdir(parents=True)
+    assert main() == 0
+    assert not (profile / "gateway.parked").exists()
+    assert _state(profile) == "running"
+
+
+def test_a_failed_replace_leaves_no_temp_file(home, monkeypatch):
+    profile = _valid(home)
+
+    def fail(a, b):
+        raise OSError("cross-device")
+    monkeypatch.setattr(profile_policy.os, "replace", fail)
+    with pytest.raises(OSError):
+        profile_policy._write_atomically(profile / "gateway.parked", "x")
     assert not list(profile.glob(".gateway.parked.*"))

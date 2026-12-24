@@ -55,6 +55,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
+from frank_control import profile_policy
 from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_policy
 
 logger = logging.getLogger("frank_control")
@@ -432,6 +433,11 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
             if body.refresh:
                 _refresh_profile(profiles_mod.get_profile_dir(name), role, slug)
                 _verify_or_block(profiles_mod.get_profile_dir(name), running=True)
+                # Passing, it counts as a start: a parked profile is unparked and its gateway started.
+                was_parked = profiles_mod.profile_is_parked(profiles_mod.get_profile_dir(name))
+                profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
+                if was_parked:
+                    _start_gateway(name)
                 created[role] = {"name": name, "already_existed": True, "refreshed": True}
             else:
                 created[role] = {"name": name, "already_existed": True}
@@ -500,8 +506,8 @@ async def chat(payload: ChatRequest, request: Request):
     if not profiles_mod.profile_exists(name):
         raise HTTPException(status_code=404, detail=f"profile {name} not provisioned")
     profile_dir = profiles_mod.get_profile_dir(name)
-    # A parked profile (tool lists not applied, or an operator stop) is not served, even while a
-    # gateway that has not stopped yet would still answer.
+    # A parked profile (its tool lists could not be applied) is not served, even while a gateway
+    # that has not stopped yet would still answer.
     if profiles_mod.profile_is_parked(profile_dir):
         raise HTTPException(status_code=409, detail=f"profile {name} is parked")
     env = _read_env(profile_dir)

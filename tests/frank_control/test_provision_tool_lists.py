@@ -138,3 +138,15 @@ def test_chat_to_a_parked_profile_is_409(frank):
         "body": {"messages": [{"role": "user", "content": "hi"}]}})
     assert response.status_code == 409
     assert response.json() == {"detail": "profile frank-camp-a-volunteer is parked"}
+
+
+def test_a_passing_refresh_unparks_and_starts_the_gateway(frank):
+    client, started, _, home = frank
+    assert _provision(client).status_code == 200
+    profile = home / "profiles" / "frank-camp-a-volunteer"
+    (profile / "gateway.parked").write_text("frank: tool lists could not be applied: x\n")
+    started.clear()
+    assert _provision(client, refresh=True).status_code == 200
+    assert not (profile / "gateway.parked").exists()
+    assert json.loads((profile / "gateway_state.json").read_text())["desired_state"] == "running"
+    assert started == ["frank-camp-a-volunteer"]

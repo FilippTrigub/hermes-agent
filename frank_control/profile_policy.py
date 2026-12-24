@@ -283,33 +283,61 @@ def _set_desired_state(profile_dir: Path, desired: str) -> None:
 def _write_atomically(path: Path, text: str) -> None:
     """Whole or not at all: written to a temp file in the same folder, fsynced, then moved in place."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def block_profile(profile_dir: Path, reason: str) -> None:
-    """Keep the profile's gateway from starting: parked for the host, stopped for its own slot."""
+    """Keep the profile's gateway from starting: stopped for its own slot first (so it cannot boot
+    whatever happens next), then parked for the host. Both are attempted; any failure is raised."""
     from hermes_cli.profiles import parked_marker_path
 
-    _write_atomically(parked_marker_path(profile_dir), f"{_BLOCK_PREFIX} {reason}\n")
-    _set_desired_state(profile_dir, "stopped")
+    failures = []
+    try:
+        _set_desired_state(profile_dir, "stopped")
+    except Exception as exc:
+        failures.append(f"desired_state stopped not written ({exc})")
+    try:
+        _write_atomically(parked_marker_path(profile_dir), f"{_BLOCK_PREFIX} {reason}\n")
+    except Exception as exc:
+        failures.append(f"park marker not written ({exc})")
+    if failures:
+        raise OSError("; ".join(failures))
 
 
 def unblock_profile(profile_dir: Path) -> bool:
-    """After a passing check: clear any park marker, whoever wrote it and whatever it holds, and let
-    the gateway start. Nobody parks an assistant by hand; a broken one recovers on its own. True
-    when there was a marker to clear."""
+    """After a passing check: let the gateway start (desired_state running, set first) and then clear
+    any park marker, whoever wrote it and whatever it is. Nobody parks an assistant by hand; a broken
+    one recovers on its own. True when anything changed."""
+    import shutil
     from hermes_cli.profiles import parked_marker_path
 
+    changed = _read_desired_state(profile_dir) != "running"
+    if changed:
+        _set_desired_state(profile_dir, "running")
     marker = parked_marker_path(profile_dir)
-    if not marker.exists():
-        return False
-    marker.unlink()
-    _set_desired_state(profile_dir, "running")
-    return True
+    if marker.is_dir() and not marker.is_symlink() and marker.parent == profile_dir:
+        shutil.rmtree(marker)
+        changed = True
+    elif marker.exists() or marker.is_symlink():
+        marker.unlink()
+        changed = True
+    return changed
+
+
+def _read_desired_state(profile_dir: Path) -> Any:
+    try:
+        data = json.loads((profile_dir / "gateway_state.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data.get("desired_state") if isinstance(data, dict) else None
 
 
 def main() -> int:
@@ -329,7 +357,7 @@ def main() -> int:
             if updates:
                 print(f"[frank] {profile_dir.name}: set {', '.join(sorted(updates))}")
             if unblock_profile(profile_dir):
-                print(f"[frank] {profile_dir.name}: tool lists valid, park cleared, gateway may start")
+                print(f"[frank] {profile_dir.name}: tool lists valid, set to running and any park cleared")
         except Exception as exc:  # one broken profile must not take the others down with it
             failed += 1
             try:
