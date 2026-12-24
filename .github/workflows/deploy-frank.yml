@@ -102,6 +102,11 @@ jobs:
             | xargs -r docker rmi || true
 
           docker pull "$IMAGE"
+
+          # A job cancelled mid-backup leaves its half-written archive behind. Removed while the old
+          # container still runs, so a failure here cannot leave it stopped.
+          mkdir -p -m 700 /opt/hermes-backups
+          find /opt/hermes-backups -maxdepth 1 -name '*.partial' -type f -delete
           docker stop quincy-hermes
 
           # A newer Hermes upgrades every profile's state.db in place and an older one cannot read
@@ -111,8 +116,6 @@ jobs:
           BACKUP_DIR=/opt/hermes-backups
           mkdir -p -m 700 "$BACKUP_DIR"
           chmod 700 "$BACKUP_DIR"
-          # A job cancelled mid-backup leaves its half-written archive behind.
-          find "$BACKUP_DIR" -maxdepth 1 -name '*.partial' -type f -delete
           BACKUP="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${RUNNING##*:}.tgz"
           if ! (umask 077; tar -C /opt/hermes-data -czf "$BACKUP.partial" .); then
             rm -f "$BACKUP.partial"
