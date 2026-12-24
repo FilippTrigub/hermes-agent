@@ -10,7 +10,7 @@ The tests that matter here are the negative ones. A refresh that quietly rewrote
 hand out a new API_SERVER_PORT while the running gateway still listened on the old one, and one
 that rewrote the MCP header would burn a campaign key row on every call.
 """
-import yaml
+import hermes_yaml as yaml  # the repo's own YAML (ruamel); PyYAML is not in the dev environment
 
 from frank_control.app import (
     ADMIN_TOOLS,

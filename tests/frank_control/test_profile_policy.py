@@ -1,7 +1,7 @@
 """Settings applied to every Frank profile at each container start (frank_control/profile_policy.py)."""
 import stat
 
-import yaml
+import hermes_yaml as yaml  # the repo's own YAML (ruamel); PyYAML is not in the dev environment
 
 from frank_control import profile_policy
 from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_policy, main
