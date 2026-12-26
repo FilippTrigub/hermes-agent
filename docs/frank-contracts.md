@@ -6,13 +6,13 @@ with whoever depends on it; a failing one is a finding, not a test to relax.
 
 **Sources** are lines in the fork as deployed before the v1.0.7 migration (commit `378beecfcb`) and
 in frank-ingest. `app.py` is `frank_control/app.py`, `client` is `lib/hermes-client.ts`, `chat` is
-`lib/hermes-chat.ts`, `deploy` is `.github/workflows/deploy-frank.yml`, `ops` is
-`docs/azure-deployment.md`.
+`lib/hermes-chat.ts`, `deploy` is the way a container is started in production (container command,
+settings, data directory), `ops` is `docs/azure-deployment.md`.
 
 **Tests** are in `tests/frank_contracts/` and drive a real container, started like production, against
 a stub model and a stub MCP server. They use dummy keys and make no model calls.
 
-The old image is production: build it from the branch that deploys, `frank-quincy-integration`
+The old image is production: build it from the branch that is released, `frank-quincy-integration`
 (`40beedc153` or later), so the upgrade contracts start from sessions production itself wrote, with
 its user keys and keyed session ids.
 
@@ -25,20 +25,34 @@ FRANK_IMAGE=frank:new FRANK_OLD_IMAGE=frank:old \
   -c /dev/null --rootdir=tests/frank_contracts -p no:cacheprovider
 ```
 
-They need only docker and pytest. Without `FRANK_OLD_IMAGE` the UPG, RB and DEP contracts skip.
+The suite starts containers with the idle command, like the deploy does by default;
+`Stack(shared_gateway=True)` starts one with `gateway run`, which the old image gets, as in production.
+
+They need only docker and pytest. Without `FRANK_OLD_IMAGE` the UPG and RB contracts skip.
 Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
+
+## Compatible for one version
+
+Hosts are updated one after another, and frank-ingest is released separately. So a new frank-control meets
+an old frank-ingest and the other way round, for hours or days. **Every change to the HTTP API below, to the settings
+or to what `frank-ingest`'s MCP server is sent stays compatible for one version:**
+
+- What is removed or renamed stays for one more release: endpoints, fields, reasons, status codes, settings.
+- What is new is optional for the other side.
+- Run the contracts against the released image too (`FRANK_IMAGE=<old>`): what frank-ingest sends today must pass on both.
 
 ## frank_control HTTP API and its auth
 
 | ID | Behaviour | Source | Test |
 |---|---|---|---|
 | API-1 | `GET /health` answers `200` without auth, with exactly `{"ok": true, "blocked": <count>, "checked_age_s": <seconds>}`: how many assistants the last re-check round left blocked (SEC-5), and how long ago that round completed (since frank-control started when none has). Read from memory, no names. | app.py `health` | `test_health_is_open_and_counts_only` |
-| API-2 | Provision and chat answer `401 {"detail": "unauthenticated"}` unless the bearer equals `FRANK_PROVISION_SECRET` exactly, and do nothing. | app.py:82 | `test_wrong_or_missing_bearer_is_401` |
-| API-3 | A server secret that is unset or under 43 characters gives 503, never open access. | app.py:67 | `test_unusable_server_secret_is_503_never_open` |
+| API-2 | Provision, chat and capacity answer `401 {"detail": "unauthenticated"}` unless the bearer equals `FRANK_PROVISION_SECRET`, or `FRANK_PROVISION_SECRET_PREVIOUS` when that is set, exactly, and do nothing. | app.py:82 | `test_wrong_or_missing_bearer_is_401`; capacity, unit: `tests/frank_control/test_capacity.py`; second secret, unit: `tests/frank_control/test_previous_secret.py` |
+| API-3 | A server secret that is unset or under 43 characters gives 503, never open access, also when a previous secret is set. A previous secret that is empty or under 43 characters grants nothing and leaves the first one working. | app.py:67 | `test_unusable_server_secret_is_503_never_open`; unit: `tests/frank_control/test_previous_secret.py` |
 | API-4 | An invalid slug or a role other than admin/volunteer gives 400. | app.py:152, 159 | `test_bad_slug_or_role_is_400` |
 | API-5 | Chat for a missing profile gives `404 {"detail": "profile frank-<slug>-<role> not provisioned"}`. frank-ingest matches the status and the words "not provisioned" to repair the campaign. | app.py:439; client:28 | `test_unprovisioned_profile_is_the_404_frank_ingest_matches_on` |
 | API-6 | A profile without a port or key gives 409. | app.py:445 | `test_profile_without_api_server_settings_is_409` |
 | API-7 | Chat answers 400 `invalid session_key` for a `session_key` that is not `web:<positive integer>`, before anything is proxied. The key names whose chat it is, whose sessions search reads and which user frank-ingest attributes a tool call to. | decision 2026-12-24 | `test_a_session_key_that_is_not_a_signed_in_user_is_400`; unit: `tests/frank_control/test_chat_session_key.py` |
+| API-8 | `GET /frank/capacity` answers exactly `{"mem_available_bytes", "cap", "used", "gateways_running"}`: the host's available memory, the campaign cap (`null` when it is off), campaigns with an admin profile, and campaign gateways whose process is up. | `frank_control/app.py` `host_capacity` | contract: `test_a_full_host_refuses_a_new_campaign_and_reports_its_capacity`; unit: `tests/frank_control/test_capacity.py` |
 
 ## Provisioning
 
@@ -52,9 +66,11 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | PROV-6 | Provisioning does not need the model endpoint to answer. | app.py:313 | `test_provisioning_does_not_need_the_model_endpoint` |
 | PROV-7 | Provisioning one campaign does not stall another's chat for more than a few seconds. | app.py is one process | `test_other_campaigns_can_chat_while_one_is_being_provisioned` |
 | PROV-8 | Each role is provisioned on its own, on creation and refresh: a failure in one never skips the other. With any role failing the answer is 500 `{"ok": false, "campaign_id", "roles": [{"role", "ok", "code"}]}` (`code` only on a failed role: `start_failed`, `start_timeout`, `tool_lists_invalid`, `park_failed`, `stop_failed`, `unpark_failed`, `park_not_removed`, `provision_failed`), never exception text or command output; details go to the service log. Only gateways that started are waited on. | `frank_control/app.py` `provision` | unit: `tests/frank_control/test_provision_tool_lists.py` |
+| PROV-9 | A host holds at most `FRANK_MAX_CAMPAIGNS` campaigns (missing or invalid: 7; `0`: no cap). A campaign with neither profile gets 503 `{"detail": {"reason": "capacity", "cap", "used"}}` once the cap is reached, and nothing is created. A campaign with either profile, and any `refresh: true`, passes. | `frank_control/capacity.py`, `app.py` `_check_capacity` | `test_a_full_host_refuses_a_new_campaign_and_reports_its_capacity`; unit: `tests/frank_control/test_capacity.py` |
 | PORT-1 | Ports come from 21000-28999 and differ per profile. | app.py:96, 187 | `test_provision_response_and_ports` |
 | PORT-2 | Every profile has its own port and its own gateway key. | app.py:403 | `test_every_profile_has_its_own_port_and_key` |
 | PORT-3 | Only 8910 listens beyond loopback inside the container. | app.py:405 | `test_gateways_listen_on_loopback_only` |
+| PORT-4 | With the idle container command, only frank-control and the campaign gateways listen on a TCP port in the container, loopback included. | ops "`FRANK_SHARED_GATEWAY`" | `test_only_frank_control_and_the_campaign_gateways_listen` |
 
 ## Chat
 
@@ -62,7 +78,7 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 |---|---|---|---|
 | CHAT-1 | Streaming chat is SSE with OpenAI chunks: text in `choices[0].delta.content`, `model` echoed, `usage` filled, then `[DONE]`. | app.py:462; client `streamHermesChat` | `test_stream_shape_matches_what_hermes_client_parses` |
 | CHAT-2 | Without `stream`, the reply is one OpenAI JSON object. | app.py:457 | `test_non_streaming_returns_openai_json` |
-| CHAT-3 | The model called is the profile's, on Azure's Responses API with the `api-version` from the URL, never the `frank-hermes` alias; nothing is stored at the provider. | ops "Model/provider" | `test_model_request_goes_to_the_configured_azure_deployment` |
+| CHAT-3 | The model called is the profile's, on Azure's Responses API with the `api-version` from the URL, never the `frank-hermes` alias; nothing is stored at the provider. | ops "Settings" | `test_model_request_goes_to_the_configured_azure_deployment` |
 | CHAT-4 | The role prompt and the request's system message both reach the model. | `docs/architecture/integrations.md`, spoken summary | `test_role_prompt_and_request_system_message_both_reach_the_model` |
 | CHAT-5 | Text arrives while the model is still generating. | app.py:462 | `test_text_arrives_while_the_model_is_still_generating` |
 | CHAT-6 | When the model endpoint fails, the turn ends within a minute. | user-visible | `test_model_outage_ends_the_turn_promptly` |
@@ -114,11 +130,11 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | FILE-5 | A content search never returns lines from a refused file or from outside the folder: a search for the campaign's MCP key, the model key or another user's chat finds nothing, in every output mode. | decision 2026-12-23 | `test_a_search_for_the_campaign_or_model_key_finds_nothing` |
 | FILE-6 | Listing the folder (`read_file` on a directory) shows only the readable entries above; listings and file-name searches show no refused entry and no symlink that leads out. | decision 2026-12-23 | `test_listing_the_folder_hides_refused_entries` |
 
-## Restarts, data, upgrade, deploy
+## Restarts, data, upgrade
 
 | ID | Behaviour | Source | Test |
 |---|---|---|---|
-| BOOT-1 | After a container restart every assistant answers on its old port, without an operator. | ops "The containers" | `test_container_restart` |
+| BOOT-1 | After a container restart every assistant answers on its old port, without an operator. | ops "What a deploy relies on" | `test_container_restart` |
 | BOOT-2 | The same after the container is recreated on the same data. | deploy | `test_container_recreated_on_the_same_volume` |
 | BOOT-3 | The same after a hard kill, with intact databases. | VM reboot | `test_hard_kill_of_the_whole_container` |
 | BOOT-4 | A crashed gateway restarts without touching the others. | s6 | `test_a_crashed_gateway_comes_back_alone` |
@@ -126,6 +142,7 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | BOOT-6 | The documented `hermes -p <profile> gateway restart` works and applies a changed tool list. | ops "A prompt change needs no restart" | `test_documented_gateway_restart_applies_a_refreshed_tool_list` |
 | BOOT-7 | Chat to a gateway that is down delivers no text, so frank-ingest may retry; other assistants keep working. (The test runs with the re-check loop's interval at an hour, since the loop starts a stopped gateway again: SEC-5.) | chat:98 | `test_chat_to_a_dead_gateway_fails_without_text` |
 | BOOT-8 | Campaign tools are still offered a minute after boot. | found in v1.0.7 | `test_campaign_tools_stay_offered_long_after_boot` |
+| BOOT-9 | With the idle container command (`sleep infinity`) frank-control and every campaign gateway run, and no shared host gateway, also on data that records the shared one as running; the same after a restart, a stop and start, a hard kill and a gateway crash. With `gateway run` the shared gateway runs too. | `hermes_cli/container_boot.py` `_runs_without_shared_gateway`; ops "`FRANK_SHARED_GATEWAY`" | `test_the_assistants_run_without_the_shared_gateway`, `test_a_killed_gateway_comes_back_without_the_shared_one`; unit: `tests/frank_control/test_container_command.py` |
 | DATA-1 | Conversations survive recreating the container. | ops | `test_container_recreated_on_the_same_volume` |
 | DATA-2 / UPG-2 | An upgrade keeps `.env`, prompt, model, MCP entry, memories and every message, and sets the toolset allowlist to v1.0.7's (which adds `file_read`). | ops | `test_settings_keys_prompts_and_transcripts_are_carried_over` |
 | UPG-1 | Existing assistants answer after the upgrade without an operator. | new | `test_every_existing_assistant_answers_without_operator_action` |
@@ -133,13 +150,7 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | UPG-4 | Search finds the user's own conversations from before the upgrade, those that carry the user's key. Older, unkeyed ones belong to nobody and are found by nobody (SESS-5). | new | `test_search_finds_conversations_from_before_the_upgrade` |
 | UPG-5 | A second start changes no configuration. | new | `test_a_second_start_changes_no_configuration` |
 | UPG-6 | New campaigns can be added after the upgrade. | new | `test_new_campaigns_can_be_added_after_the_upgrade` |
-| RB-1 | The old image with the pre-upgrade backup works, with all data up to the backup. | new | `test_old_image_with_its_backup_is_fully_restored`, `test_the_backup_the_deploy_made_restores_the_old_version` |
-| DEP-1 | A deploy keeps the operator's `FRANK_*`/`HERMES_*` settings; image-baked variables come from the new image. | deploy:80 | `test_the_real_deploy_script_upgrades_the_vm` |
-| DEP-2 | A deploy prints no secret. The log is public. | deploy:109 | same |
-| DEP-3 | The container is published on 127.0.0.1 only and the previous image is kept. | deploy:97, 111 | same |
-| DEP-4 | If the backup fails, the old version keeps running. | new | `test_a_failed_backup_leaves_the_old_version_running` |
-| DEP-5 | A deploy reports `FRANK_DEPLOY_OK` only once every assistant's gateway answers an authenticated request with its own key, waiting up to 420 s after `/health`; otherwise `FRANK_DEPLOY_FAILED` with the names of those that do not. Only names and counts are printed. | deploy | `test_the_real_deploy_script_upgrades_the_vm`, `test_the_deploy_fails_while_an_assistant_does_not_answer` |
-| DEP-6 | Every deploy leaves an owner-only backup that restores the previous version. The backup directory is 700 and keeps the newest three archives; a failed backup leaves no half-written file, and half-written files left by a cancelled deploy are removed before the next backup. | new | `test_the_backup_the_deploy_made_restores_the_old_version`, `test_the_real_deploy_script_upgrades_the_vm`, `test_a_failed_backup_leaves_the_old_version_running` |
+| RB-1 | The old image with the pre-upgrade backup works, with all data up to the backup. | new | `test_old_image_with_its_backup_is_fully_restored` |
 
 ## Checked by hand
 
@@ -147,6 +158,4 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 |---|---|
 | Azure accepts v1.0.7's requests for `gpt-5.6-luna` | One chat per role on the rehearsal copy with the real key |
 | frank-ingest's real MCP server works with v1.0.7's MCP client | Ask an admin assistant for the field status |
-| TLS through Caddy at `agent.quincy.run` | `curl https://agent.quincy.run/health` after cutover |
-| `az vm run-command` and ACR access in the workflow | First run of the deploy workflow |
 | Answer quality and tone | Compare a few real questions on the rehearsal copy |
