@@ -69,7 +69,7 @@ At every container start, `docker/cont-init.d/016-frank-profile-policy` brings t
 Two hazards are load-bearing in that script, both learned the hard way:
 
 - **Shell tracing must stay off around `docker run`.** The script runs under `set -euxo pipefail`, and `set -x` echoes the fully expanded command line — including `FRANK_PROVISION_SECRET` and `FRANK_MODEL_API_KEY` — to stderr, which `az vm run-command invoke` returns in its JSON and GitHub prints into the workflow log. **This repository is a public fork, so every run before 2026-09-15 published both values.** Both were rotated on 2026-09-15 and the `docker run` is now wrapped in `set +x` / `set -x`. Do not widen that window, and do not add tracing to any command that touches the env array.
-- **The container args must end with `gateway run`.** Omitting them produces a container that starts and exits in about twelve seconds, forever, under the restart policy (observed live 2026-07-21).
+- **The container args must name a command that keeps running:** `sleep infinity`, or `gateway run` on a host with the shared gateway (see `FRANK_SHARED_GATEWAY` below). The deploy picks one; a manual `docker run` must end with it. Without args the container starts and exits in about twelve seconds, forever, under the restart policy (observed live 2026-07-21).
 
 ## Initial VM bootstrap (one-off, already done)
 
@@ -88,6 +88,17 @@ Not committed anywhere. Read it from the running container with `docker inspect 
 ## `FRANK_MAX_CAMPAIGNS`
 
 How many campaigns this container accepts; optional. Missing or invalid means 7, `0` turns the cap off. It is a container environment variable like the other `FRANK_*` values: set it with `-e` when the container is created, and every later deploy carries it over. `GET /frank/capacity` (same bearer secret) reports the cap, the used slots, the available memory and the running gateways.
+
+## `FRANK_SHARED_GATEWAY`
+
+Whether this host also runs Hermes's shared host gateway; optional. It serves no campaign assistant: each has a gateway of its own. Missing means off, and so does any value but `1`, `true` or `yes`. It is a container environment variable like the other `FRANK_*` values: set it with `-e` when the container is created, and every later deploy carries it over. The deploy reads it to choose the container command:
+
+- **off**: `sleep infinity`. The command only keeps the container up; s6 is process 1 and runs frank-control and the campaign gateways. At container start `hermes_cli/container_boot.py` leaves the shared gateway's slot down, even when the data directory records it as running from an earlier start.
+- **on**: `gateway run`, which starts the shared gateway beside them.
+
+The command decides, not the variable: when creating a container by hand, give both. To switch a host, recreate its container with the variable and the matching command; later deploys keep both. Nothing on disk has to change in either direction.
+
+Only the shared gateway served the **root** profile's (`/opt/hermes-data` itself) messaging platforms, its API server on port 8642 and its web app, so those stop with it; Frank uses none of them. Root cron jobs and kanban dispatch do not stop: a campaign gateway picks them up. There are none on a Frank host. Its own log, `logs/gateways/default/`, gets no new lines.
 
 ## Rotating keys
 

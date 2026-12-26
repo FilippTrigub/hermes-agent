@@ -25,6 +25,9 @@ FRANK_IMAGE=frank:new FRANK_OLD_IMAGE=frank:old \
   -c /dev/null --rootdir=tests/frank_contracts -p no:cacheprovider
 ```
 
+The suite starts containers with the idle command, like the deploy does by default;
+`Stack(shared_gateway=True)` starts one with `gateway run`, which the old image gets, as in production.
+
 They need only docker and pytest. Without `FRANK_OLD_IMAGE` the UPG, RB and DEP contracts skip.
 Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 
@@ -39,7 +42,7 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | API-5 | Chat for a missing profile gives `404 {"detail": "profile frank-<slug>-<role> not provisioned"}`. frank-ingest matches the status and the words "not provisioned" to repair the campaign. | app.py:439; client:28 | `test_unprovisioned_profile_is_the_404_frank_ingest_matches_on` |
 | API-6 | A profile without a port or key gives 409. | app.py:445 | `test_profile_without_api_server_settings_is_409` |
 | API-7 | Chat answers 400 `invalid session_key` for a `session_key` that is not `web:<positive integer>`, before anything is proxied. The key names whose chat it is, whose sessions search reads and which user frank-ingest attributes a tool call to. | decision 2026-12-24 | `test_a_session_key_that_is_not_a_signed_in_user_is_400`; unit: `tests/frank_control/test_chat_session_key.py` |
-| API-8 | `GET /frank/capacity` answers exactly `{"mem_available_bytes", "cap", "used", "gateways_running"}`: the host's available memory, the campaign cap (`null` when it is off), campaigns with an admin profile, and campaign gateways whose process is up. | `frank_control/app.py` `host_capacity` | unit: `tests/frank_control/test_capacity.py` |
+| API-8 | `GET /frank/capacity` answers exactly `{"mem_available_bytes", "cap", "used", "gateways_running"}`: the host's available memory, the campaign cap (`null` when it is off), campaigns with an admin profile, and campaign gateways whose process is up. | `frank_control/app.py` `host_capacity` | contract: `test_a_full_host_refuses_a_new_campaign_and_reports_its_capacity`; unit: `tests/frank_control/test_capacity.py` |
 
 ## Provisioning
 
@@ -53,10 +56,11 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | PROV-6 | Provisioning does not need the model endpoint to answer. | app.py:313 | `test_provisioning_does_not_need_the_model_endpoint` |
 | PROV-7 | Provisioning one campaign does not stall another's chat for more than a few seconds. | app.py is one process | `test_other_campaigns_can_chat_while_one_is_being_provisioned` |
 | PROV-8 | Each role is provisioned on its own, on creation and refresh: a failure in one never skips the other. With any role failing the answer is 500 `{"ok": false, "campaign_id", "roles": [{"role", "ok", "code"}]}` (`code` only on a failed role: `start_failed`, `start_timeout`, `tool_lists_invalid`, `park_failed`, `stop_failed`, `unpark_failed`, `park_not_removed`, `provision_failed`), never exception text or command output; details go to the service log. Only gateways that started are waited on. | `frank_control/app.py` `provision` | unit: `tests/frank_control/test_provision_tool_lists.py` |
-| PROV-9 | A host holds at most `FRANK_MAX_CAMPAIGNS` campaigns (missing or invalid: 7; `0`: no cap). A campaign with neither profile gets 503 `{"detail": {"reason": "capacity", "cap", "used"}}` once the cap is reached, and nothing is created. A campaign with either profile, and any `refresh: true`, passes. | `frank_control/capacity.py`, `app.py` `_check_capacity` | unit: `tests/frank_control/test_capacity.py` |
+| PROV-9 | A host holds at most `FRANK_MAX_CAMPAIGNS` campaigns (missing or invalid: 7; `0`: no cap). A campaign with neither profile gets 503 `{"detail": {"reason": "capacity", "cap", "used"}}` once the cap is reached, and nothing is created. A campaign with either profile, and any `refresh: true`, passes. | `frank_control/capacity.py`, `app.py` `_check_capacity` | `test_a_full_host_refuses_a_new_campaign_and_reports_its_capacity`; unit: `tests/frank_control/test_capacity.py` |
 | PORT-1 | Ports come from 21000-28999 and differ per profile. | app.py:96, 187 | `test_provision_response_and_ports` |
 | PORT-2 | Every profile has its own port and its own gateway key. | app.py:403 | `test_every_profile_has_its_own_port_and_key` |
 | PORT-3 | Only 8910 listens beyond loopback inside the container. | app.py:405 | `test_gateways_listen_on_loopback_only` |
+| PORT-4 | With the idle container command, only frank-control and the campaign gateways listen on a TCP port in the container, loopback included. | ops "`FRANK_SHARED_GATEWAY`" | `test_only_frank_control_and_the_campaign_gateways_listen` |
 
 ## Chat
 
@@ -128,6 +132,7 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | BOOT-6 | The documented `hermes -p <profile> gateway restart` works and applies a changed tool list. | ops "A prompt change needs no restart" | `test_documented_gateway_restart_applies_a_refreshed_tool_list` |
 | BOOT-7 | Chat to a gateway that is down delivers no text, so frank-ingest may retry; other assistants keep working. (The test runs with the re-check loop's interval at an hour, since the loop starts a stopped gateway again: SEC-5.) | chat:98 | `test_chat_to_a_dead_gateway_fails_without_text` |
 | BOOT-8 | Campaign tools are still offered a minute after boot. | found in v1.0.7 | `test_campaign_tools_stay_offered_long_after_boot` |
+| BOOT-9 | With the idle container command (`sleep infinity`) frank-control and every campaign gateway run, and no shared host gateway, also on data that records the shared one as running; the same after a restart, a stop and start, a hard kill and a gateway crash. With `gateway run` the shared gateway runs too. | `hermes_cli/container_boot.py` `_runs_without_shared_gateway`; ops "`FRANK_SHARED_GATEWAY`" | `test_the_assistants_run_without_the_shared_gateway`, `test_a_killed_gateway_comes_back_without_the_shared_one`; unit: `tests/frank_control/test_container_command.py` |
 | DATA-1 | Conversations survive recreating the container. | ops | `test_container_recreated_on_the_same_volume` |
 | DATA-2 / UPG-2 | An upgrade keeps `.env`, prompt, model, MCP entry, memories and every message, and sets the toolset allowlist to v1.0.7's (which adds `file_read`). | ops | `test_settings_keys_prompts_and_transcripts_are_carried_over` |
 | UPG-1 | Existing assistants answer after the upgrade without an operator. | new | `test_every_existing_assistant_answers_without_operator_action` |
@@ -142,6 +147,7 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | DEP-4 | If the backup fails, the old version keeps running. | new | `test_a_failed_backup_leaves_the_old_version_running` |
 | DEP-5 | A deploy reports `FRANK_DEPLOY_OK` only once every assistant's gateway answers an authenticated request with its own key, waiting up to 420 s after `/health`; otherwise `FRANK_DEPLOY_FAILED` with the names of those that do not. Only names and counts are printed. | deploy | `test_the_real_deploy_script_upgrades_the_vm`, `test_the_deploy_fails_while_an_assistant_does_not_answer` |
 | DEP-6 | Every deploy leaves an owner-only backup that restores the previous version. The backup directory is 700 and keeps the newest three archives; a failed backup leaves no half-written file, and half-written files left by a cancelled deploy are removed before the next backup. | new | `test_the_backup_the_deploy_made_restores_the_old_version`, `test_the_real_deploy_script_upgrades_the_vm`, `test_a_failed_backup_leaves_the_old_version_running` |
+| DEP-7 | A deploy starts the container with `sleep infinity`, or with `gateway run` when the running container has `FRANK_SHARED_GATEWAY` set to `1`, `true` or `yes`; the setting is carried over. | deploy; ops "`FRANK_SHARED_GATEWAY`" | `test_the_real_deploy_script_upgrades_the_vm`, `test_the_setting_brings_the_shared_gateway_back_and_is_carried_over` |
 
 ## Checked by hand
 
