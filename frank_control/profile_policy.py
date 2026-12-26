@@ -391,15 +391,18 @@ def _read_desired_state(profile_dir: Path) -> Any:
     return data.get("desired_state") if isinstance(data, dict) else None
 
 
+def frank_profile_dirs(profiles_root: Path) -> list[Path]:
+    """Every frank profile folder under ``profiles_root``, sorted by name."""
+    return [d for d in sorted(profiles_root.glob("frank-*")) if _FRANK_PROFILE_RE.match(d.name) and d.is_dir()]
+
+
 def main() -> int:
     """Apply and verify the policy of every frank profile. A profile that fails either is blocked
     from starting (see ``block_profile``); the others carry on. Exit status 1 when any failed."""
     from hermes_constants import get_hermes_home
 
     failed = 0
-    for profile_dir in sorted((get_hermes_home() / "profiles").glob("frank-*")):
-        if not _FRANK_PROFILE_RE.match(profile_dir.name) or not profile_dir.is_dir():
-            continue
+    for profile_dir in frank_profile_dirs(get_hermes_home() / "profiles"):
         try:
             if not (profile_dir / "config.yaml").is_file():
                 raise ToolListError("config.yaml is missing")
