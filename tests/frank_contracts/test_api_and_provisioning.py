@@ -16,9 +16,12 @@ TOOLSETS = ["memory", "todo", "session_search", "file_read"]
 
 
 @pytest.mark.contract("API-1")
-def test_health_is_open_and_static(stack):
+def test_health_is_open_and_counts_only(stack):
     status, text = http("GET", stack.url + "/health")
-    assert (status, json.loads(text)) == (200, {"ok": True})
+    body = json.loads(text)
+    assert status == 200 and set(body) == {"ok", "blocked", "checked_age_s"}
+    assert body["ok"] is True and body["blocked"] == 0 and 0 <= body["checked_age_s"] <= 600
+    assert "frank-" not in text and "camp-" not in text
 
 
 @pytest.mark.contract("API-2")
