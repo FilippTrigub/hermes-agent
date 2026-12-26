@@ -160,7 +160,7 @@ class Stack:
             "for p in Path('/proc').glob('[0-9]*'):\n"
             "    try: argv = (p / 'cmdline').read_bytes().decode().split('\\0')\n"
             "    except OSError: continue\n"
-            "    if 'gateway' in argv and argv[argv.index('gateway') + 1:][:1] == ['run']:\n"
+            "    if 'python' in argv[0] and 'gateway' in argv and argv[argv.index('gateway') + 1:][:1] == ['run']:\n"
             "        found.append(next((a for a in argv if a.startswith('frank-')), 'default'))\n"
             "print(json.dumps(sorted(found)))"))
 
