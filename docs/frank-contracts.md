@@ -31,6 +31,16 @@ The suite starts containers with the idle command, like the deploy does by defau
 They need only docker and pytest. Without `FRANK_OLD_IMAGE` the UPG, RB and DEP contracts skip.
 Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 
+## Compatible for one version
+
+Hosts are updated one after another, and frank-ingest is released separately. So a new frank-control meets
+an old frank-ingest and the other way round, for hours or days. **Every change to the HTTP API below, to the settings
+or to what `frank-ingest`'s MCP server is sent stays compatible for one version:**
+
+- What is removed or renamed stays for one more release: endpoints, fields, reasons, status codes, settings.
+- What is new is optional for the other side.
+- Run the contracts against the released image too (`FRANK_IMAGE=<old>`): what frank-ingest sends today must pass on both.
+
 ## frank_control HTTP API and its auth
 
 | ID | Behaviour | Source | Test |

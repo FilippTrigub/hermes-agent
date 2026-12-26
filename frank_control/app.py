@@ -35,6 +35,10 @@ here since this process doesn't load the dashboard's plugin/auth framework):
 
 While that secret is being replaced, ``FRANK_PROVISION_SECRET_PREVIOUS`` is accepted as well.
 
+Changes to these routes stay compatible for one version, because hosts and frank-ingest are updated one
+after another: what goes away stays for one more, what is new is optional for the other side. See
+``docs/frank-contracts.md``, "Compatible for one version".
+
 frank-ingest only ever needs this one shared secret and this one base URL —
 Hermes is the single source of truth for per-profile ports/keys; nothing is
 duplicated in frank-ingest's own database.
