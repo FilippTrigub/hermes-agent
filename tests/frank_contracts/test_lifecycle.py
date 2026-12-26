@@ -1,6 +1,6 @@
 """BOOT-*, SEC-4: restarts, crashes and redeploys need no operator."""
 import pytest
-from harness import docker, tool_names, wait_for
+from harness import Stack, docker, image_from_env, tool_names, wait_for
 
 PROFILES = [("camp-a", "admin"), ("camp-a", "volunteer")]
 
@@ -90,9 +90,23 @@ def test_documented_gateway_restart_applies_a_refreshed_tool_list(ready):
     assert {"read_file", "search_files"} <= names  # the allowlist's read-only file tools, confined
 
 
+@pytest.fixture
+def ready_without_recheck():
+    """The re-check loop starts a stopped gateway whose lists pass (SEC-5); here only its start round runs."""
+    s = Stack(image_from_env("FRANK_IMAGE"), env={"FRANK_RECHECK_INTERVAL_S": "3600"})
+    try:
+        s.up()
+        s.provision("camp-a")
+        assert_all_answer(s)
+        yield s
+    finally:
+        s.down()
+
+
 @pytest.mark.contract("BOOT-7")
-def test_chat_to_a_dead_gateway_fails_without_text(ready):
+def test_chat_to_a_dead_gateway_fails_without_text(ready_without_recheck):
     """hermes-chat.ts retries a broken stream only if no text reached the browser."""
+    ready = ready_without_recheck
     docker("exec", "-e", "HERMES_NONINTERACTIVE=1", ready.name, "python", "-m", "hermes_cli.main", "-p",
            "frank-camp-a-admin", "gateway", "stop")
     wait_for(lambda: gateway_pid(ready) is None, 60, "gateway stop")
