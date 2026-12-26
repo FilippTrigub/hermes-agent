@@ -37,7 +37,7 @@ elif args[0] == "exec":
 
 @pytest.fixture
 def deploy(tmp_path):
-    body = re.search(r"cat > redeploy\.sh <<'SCRIPT'\n(.*?)\n\s*SCRIPT\n", WORKFLOW.read_text(), re.S).group(1)
+    body = re.search(r"cat > redeploy\.sh <<'SCRIPT'\n(.*?)\n\s*SCRIPT\n", WORKFLOW.read_text(), re.DOTALL).group(1)
     text = "\n".join(line[10:] for line in body.splitlines()) + "\n"
     changes = tmp_path / "hermes-env-changes"
     for path in ("/opt/hermes-backups", "/opt/hermes-data", "/opt/hermes-env-changes"):
@@ -58,7 +58,7 @@ def deploy(tmp_path):
             changes.write_text(change_lines)
         (tmp_path / "run").unlink(missing_ok=True)
         done = subprocess.run(
-            ["bash", str(script), "registry/quincy-hermes:new"], capture_output=True, text=True, timeout=60,
+            ["bash", str(script), "registry/quincy-hermes:new"], capture_output=True, text=True, timeout=60, check=False,
             stdin=subprocess.DEVNULL,
             env={"PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "STATE": str(tmp_path)})
         for secret in (OLD, NEW, MODEL_KEY):
