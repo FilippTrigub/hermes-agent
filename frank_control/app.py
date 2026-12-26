@@ -47,8 +47,9 @@ import secrets
 import subprocess
 import sys
 import time
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -164,6 +165,9 @@ def _used_ports() -> set[int]:
 
 
 def _allocate_port() -> int:
+    # Runs on the single event loop, and nothing awaits between this read and the caller's
+    # _write_env, so two provisions cannot pick the same port. Moving provisioning to a thread
+    # needs a lock around the read-allocate-write sequence first.
     used = _used_ports()
     for port in _PORT_RANGE:
         if port not in used:
@@ -330,6 +334,10 @@ def _write_mcp_and_model(
 
 
 def _start_gateway(profile_name: str) -> None:
+    # Blocking on purpose: provisioning runs on the single event loop with no await between port
+    # read and write (see _allocate_port). Do not move this to a thread without a lock around the
+    # provision body. While it runs, other requests wait; provision() logs how long.
+    #
     # create_profile announces the new profile to the host gateway before its config.yaml says
     # `gateway.standalone`, so the host may have adopted it; `gateway start` refuses a profile the
     # host still lists. This rescan makes the host re-read the config and let go of it.
@@ -357,9 +365,12 @@ def _stop_gateway(profile_name: str) -> bool:
     return done.returncode == 0
 
 
-def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
+def _verify_or_block(profile_dir: Path, *, running: bool, timer: Optional[_HeldTimer] = None,
+                     role: str = "") -> None:
     """The container-start check, before a gateway runs on these lists (SEC-5): a profile whose tool
-    lists fail it is parked (and its running gateway stopped) and the request answers 500."""
+    lists fail it is parked (and its running gateway stopped) and the request answers 500.
+
+    ``timer``/``role``: when given, the gateway stop is counted as held time for that role."""
     from frank_control import profile_policy
 
     try:
@@ -372,10 +383,71 @@ def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
         except Exception as block_exc:  # the stop below must still run
             logger.error("profile %s: could not be parked: %s", profile_dir.name, block_exc)
             detail += f"; it could not be parked ({block_exc})"
-        if running and not _stop_gateway(profile_dir.name):
-            logger.error("profile %s: its gateway could not be stopped and may still serve", profile_dir.name)
-            detail += "; its gateway could not be stopped and may still serve until restarted"
+        if running:
+            with timer.held(role) if timer else nullcontext():
+                stopped = _stop_gateway(profile_dir.name)
+            if not stopped:
+                logger.error("profile %s: its gateway could not be stopped and may still serve", profile_dir.name)
+                detail += "; its gateway could not be stopped and may still serve until restarted"
         raise HTTPException(status_code=500, detail=detail) from exc
+
+
+# ---------------------------------------------------------------------------
+# Held-time accounting for blocking gateway calls
+# ---------------------------------------------------------------------------
+
+# A provision that held the request thread longer than this logs at WARNING.
+_HELD_WARN_S = 20.0
+
+
+class _HeldTimer:
+    """Seconds spent in blocking calls (gateway start/stop, multiplexer rescan), per role.
+
+    Wrap each blocking call in ``with timer.held(role):``. The time is added in a ``finally``, so a
+    call that raises or times out is still counted.
+    """
+
+    def __init__(self) -> None:
+        self.seconds: dict[str, float] = {}
+
+    @contextmanager
+    def held(self, role: str) -> Iterator[None]:
+        started = time.monotonic()
+        try:
+            yield
+        finally:
+            self.seconds[role] = self.seconds.get(role, 0.0) + (time.monotonic() - started)
+
+    @property
+    def total(self) -> float:
+        return sum(self.seconds.values())
+
+
+def _outcome(exc: Optional[BaseException]) -> str:
+    """A short outcome label: the exception's type only, never its message or command output."""
+    if exc is None:
+        return "ok"
+    if isinstance(exc, HTTPException):
+        return f"failed:HTTPException({exc.status_code})"
+    return f"failed:{type(exc).__name__}"
+
+
+def _log_provision(*, kind: str, campaign_slug: str, profiles: dict[str, str], timer: _HeldTimer,
+                   exc: Optional[BaseException]) -> None:
+    """One line per provision: kind, profile names, held seconds per role, outcome.
+
+    ``profiles`` maps role to profile name. Logs no keys, environment or command output.
+    """
+    total = timer.total
+    per_role = " ".join(
+        f"{role}={name}:{timer.seconds.get(role, 0.0):.3f}s" for role, name in profiles.items()
+    )
+    level = logging.WARNING if total > _HELD_WARN_S else logging.INFO
+    logger.log(
+        level,
+        "frank provision: campaign=%s kind=%s held=%.3fs %s outcome=%s",
+        campaign_slug, kind, total, per_role, _outcome(exc),
+    )
 
 
 # A v1 gateway takes 10 to 20 s to listen on the VM's two cores.
@@ -426,6 +498,36 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
     from hermes_cli import profiles as profiles_mod
 
     slug = _validate_slug(body.campaign_slug)
+    timer = _HeldTimer()
+    failure: Optional[BaseException] = None
+    try:
+        created, restarted_ports = _provision_roles(body, slug, timer, profiles_mod)
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _log_provision(
+            kind="refresh" if body.refresh else "create",
+            campaign_slug=slug,
+            profiles={role: _profile_name(slug, role) for role in _ROLES},
+            timer=timer,
+            exc=failure,
+        )
+
+    # The listen-wait awaits, so it does not hold other requests and is not counted.
+    await _wait_until_listening([p["port"] for p in created.values() if "port" in p] + restarted_ports)
+    return {
+        "ok": True,
+        "campaign_id": body.campaign_id,
+        "profiles": created,
+        "held_seconds": round(timer.total, 3),
+    }
+
+
+def _provision_roles(
+    body: ProvisionRequest, slug: str, timer: _HeldTimer, profiles_mod: Any
+) -> tuple[dict[str, Any], list[int]]:
+    """Create, or refresh, each role's profile and start its gateway; blocking calls are timed."""
     created: dict[str, Any] = {}
     restarted_ports: list[int] = []
     for role in _ROLES:
@@ -433,12 +535,13 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
         if profiles_mod.profile_exists(name):
             if body.refresh:
                 _refresh_profile(profiles_mod.get_profile_dir(name), role, slug)
-                _verify_or_block(profiles_mod.get_profile_dir(name), running=True)
+                _verify_or_block(profiles_mod.get_profile_dir(name), running=True, timer=timer, role=role)
                 # Passing, it counts as a start: any park is cleared and the gateway started. `gateway
                 # start` on a slot that is already up does nothing, so this also recovers a profile
                 # left stopped by a failed start or a crash right after an unpark.
                 profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
-                _start_gateway(name)
+                with timer.held(role):
+                    _start_gateway(name)
                 port = _read_env(profiles_mod.get_profile_dir(name)).get("API_SERVER_PORT")
                 if port and port.isdigit():
                     restarted_ports.append(int(port))
@@ -472,11 +575,10 @@ async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
             "API_SERVER_KEY": secrets.token_urlsafe(32),
         })
         _verify_or_block(path, running=False)
-        _start_gateway(name)
+        with timer.held(role):
+            _start_gateway(name)
         created[role] = {"name": name, "already_existed": False, "port": port}
-
-    await _wait_until_listening([p["port"] for p in created.values() if "port" in p] + restarted_ports)
-    return {"ok": True, "campaign_id": body.campaign_id, "profiles": created}
+    return created, restarted_ports
 
 
 # ---------------------------------------------------------------------------
