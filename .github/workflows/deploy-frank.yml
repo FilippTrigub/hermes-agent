@@ -92,6 +92,17 @@ jobs:
             ENV_FLAGS+=(-e "$v")
           done
 
+          # Whether this host also runs the shared host gateway, which serves no campaign assistant.
+          # Off unless FRANK_SHARED_GATEWAY says otherwise; the setting is carried over like the
+          # others. The idle command only keeps the container up: s6 runs frank-control and the
+          # assistants' gateways either way.
+          SHARED_GATEWAY="$(docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' \
+            | sed -n 's/^FRANK_SHARED_GATEWAY=//p')"
+          case "$SHARED_GATEWAY" in
+            1|true|TRUE|True|yes|YES|Yes) COMMAND=(gateway run) ;;
+            *) COMMAND=(sleep infinity) ;;
+          esac
+
           # Every deploy leaves its 3.8 GB image behind. On 2026-10-03 six of them filled the 29 GB
           # disk, the pull failed, run-command could not even save its status, and Azure refused
           # every later run-command as "in progress" until walinuxagent was restarted. So before
@@ -140,7 +151,7 @@ jobs:
             -p 127.0.0.1:8910:8910 \
             -v /opt/hermes-data:/opt/data \
             "${ENV_FLAGS[@]}" \
-            "$IMAGE" gateway run
+            "$IMAGE" "${COMMAND[@]}"
           set -x
 
           HEALTHY=
