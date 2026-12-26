@@ -432,3 +432,68 @@ def test_a_failed_unpark_is_reported_as_such_and_the_profile_stays_parked(home, 
     assert "could not be unparked" in out and "state file is read-only" in out
     assert "tool lists not applied" not in out
     assert (profile / "gateway.parked").exists()
+
+
+# -- unblock_profile reports what it really did ----------------------------------------------------
+
+def _parked_and_stopped(profile):
+    (profile / "gateway.parked").write_text("frank: tool lists could not be applied: x\n")
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+
+
+def _marker_cannot_be_removed(monkeypatch):
+    real_unlink = Path.unlink
+
+    def refuse(self, *a, **k):
+        if self.name == "gateway.parked":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", refuse)
+
+
+def test_an_unpark_reports_the_state_set_and_the_marker_removed(home):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    result = profile_policy.unblock_profile(profile)
+    assert (result.running, result.state_written, result.marker_removed, result.error) == (True, True, True, "")
+    assert result.changed and result.describe() == "tool lists valid, set to running and any park cleared"
+
+
+def test_an_unpark_with_nothing_to_do_changes_nothing(home):
+    result = profile_policy.unblock_profile(_valid(home))
+    assert (result.running, result.state_written, result.marker_removed, result.changed) == (True, False, None, False)
+
+
+def test_a_marker_that_cannot_be_removed_is_reported_as_starting_and_retried(home, monkeypatch):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    _marker_cannot_be_removed(monkeypatch)
+    result = profile_policy.unblock_profile(profile)
+    assert result.running and result.marker_removed is False and "Permission denied" in result.error
+    assert _state(profile) == "running" and (profile / "gateway.parked").exists()
+    line = result.describe()
+    assert "set to running, it will start" in line and "park file not removed, will retry" in line
+
+
+def test_a_state_that_cannot_be_set_leaves_the_marker_and_says_it_stays_parked(home, monkeypatch):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+
+    def cannot_set(profile_dir, desired):
+        raise OSError(30, "Read-only file system")
+    monkeypatch.setattr(profile_policy, "_set_desired_state", cannot_set)
+    result = profile_policy.unblock_profile(profile)
+    assert not result.running and result.marker_removed is None and "Read-only" in result.error
+    assert (profile / "gateway.parked").exists()
+    assert "stays parked" in result.describe()
+
+
+def test_the_start_check_logs_the_partial_unpark_as_it_really_is(home, monkeypatch, capsys):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    _marker_cannot_be_removed(monkeypatch)
+    assert main() == 1
+    out = capsys.readouterr().out
+    assert f"[frank] ERROR {profile.name}: tool lists valid, set to running, it will start; " \
+           "park file not removed, will retry" in out
+    assert "stays parked" not in out

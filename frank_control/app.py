@@ -556,9 +556,16 @@ def _provision_roles(
                 # Passing, it counts as a start: any park is cleared and the gateway started. `gateway
                 # start` on a slot that is already up does nothing, so this also recovers a profile
                 # left stopped by a failed start or a crash right after an unpark.
-                profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
+                unblocked = profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
+                if unblocked.changed or unblocked.error:
+                    log = logger.error if unblocked.error else logger.info
+                    log("profile %s: %s", name, unblocked.describe())
+                if not unblocked.running:
+                    raise HTTPException(status_code=500, detail=f"profile {name}: {unblocked.describe()}")
                 with timer.held(role):
                     _start_gateway(name)
+                if unblocked.error:  # running, so it starts; the re-check loop removes the park file
+                    raise HTTPException(status_code=500, detail=f"profile {name}: {unblocked.describe()}")
                 port = _read_env(profiles_mod.get_profile_dir(name)).get("API_SERVER_PORT")
                 if port and port.isdigit():
                     restarted_ports.append(int(port))

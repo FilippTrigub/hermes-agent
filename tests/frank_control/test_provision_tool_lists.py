@@ -226,3 +226,25 @@ def test_a_profile_parked_at_creation_is_servable_once_fixed(frank, monkeypatch)
         "campaign_slug": "camp-a", "role": "admin", "session_key": "web:1",
         "body": {"messages": [{"role": "user", "content": "hi"}]}})
     assert reply.status_code == 200 and reply.json()["choices"][0]["message"]["content"] == "hi"
+
+
+def test_a_refresh_whose_park_file_cannot_be_removed_starts_it_and_says_it_will_retry(frank, monkeypatch, caplog):
+    import logging
+    from pathlib import Path
+    client, started, _, home = frank
+    assert _provision(client).status_code == 200
+    profile = home / "profiles" / "frank-camp-a-volunteer"
+    (profile / "gateway.parked").write_text("frank: tool lists could not be applied: x\n")
+    real_unlink = Path.unlink
+
+    def refuse(self, *a, **k):
+        if self.name == "gateway.parked":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", refuse)
+    started.clear()
+    caplog.set_level(logging.INFO, logger="frank_control")
+    response = _refresh(client)
+    assert response.status_code == 500 and "park file not removed, will retry" in response.json()["detail"]
+    assert "frank-camp-a-volunteer" in started
+    assert "frank-camp-a-volunteer: tool lists valid, set to running, it will start; park file not removed" in caplog.text
