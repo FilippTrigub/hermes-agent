@@ -374,3 +374,27 @@ def test_a_failure_outside_the_start_is_reported_with_a_fixed_code(frank, monkey
     assert response.json()["roles"] == [{"role": "admin", "ok": False, "code": "provision_failed"},
                                         {"role": "volunteer", "ok": True}]
     assert "private" not in response.text and started == [VOLUNTEER]
+
+
+def test_a_refresh_of_a_symlinked_profile_folder_keeps_it_parked_and_refreshes_the_other(frank, caplog):
+    import logging
+    import shutil
+    client, started, _, home = frank
+    assert _provision(client).status_code == 200
+    link = home / "profiles" / ADMIN
+    real = home / "elsewhere" / ADMIN
+    real.parent.mkdir()
+    shutil.move(str(link), str(real))
+    link.symlink_to(real, target_is_directory=True)
+    (real / "gateway.parked").write_text("frank: tool lists could not be applied: x\n")
+    (real / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+    started.clear()
+    caplog.set_level(logging.INFO, logger="frank_control")
+    response = _refresh(client)
+    assert response.status_code == 500
+    assert response.json()["roles"] == [{"role": "admin", "ok": False, "code": "unpark_failed"},
+                                        {"role": "volunteer", "ok": True}]
+    assert started == [VOLUNTEER]
+    assert (real / "gateway.parked").exists()
+    assert json.loads((real / "gateway_state.json").read_text())["desired_state"] == "stopped"
+    assert f"{ADMIN}: tool lists valid but it could not be unparked, it stays parked" in caplog.text

@@ -313,6 +313,23 @@ def block_profile(profile_dir: Path, reason: str) -> None:
         raise OSError("; ".join(failures))
 
 
+class ProfileFolderError(Exception):
+    """The folder is not one ``unblock_profile`` may remove anything from: a symlink, or not directly
+    under ``profiles/``."""
+
+
+def _require_profile_folder(profile_dir: Path) -> None:
+    """A real folder directly under ``<HERMES_HOME>/profiles/``, or ``ProfileFolderError``. The park
+    marker is removed inside it, so a symlinked folder would move that removal elsewhere."""
+    from hermes_constants import get_hermes_home
+
+    if profile_dir.is_symlink():
+        raise ProfileFolderError(f"profile folder {profile_dir.name} is a symlink")
+    root = os.path.realpath(get_hermes_home() / "profiles")
+    if os.path.dirname(os.path.realpath(profile_dir)) != root:
+        raise ProfileFolderError(f"profile folder {profile_dir.name} is not directly under profiles/")
+
+
 @dataclass(frozen=True)
 class UnblockResult:
     """What ``unblock_profile`` did, so a caller logs what really happens to the gateway.
@@ -343,10 +360,14 @@ def unblock_profile(profile_dir: Path) -> UnblockResult:
     """After a passing check: let the gateway start (desired_state running, set first) and then clear
     any park marker, whoever wrote it and whatever it is. Nobody parks an assistant by hand; a broken
     one recovers on its own. A step that fails is reported in the result, not raised; when running
-    cannot be set the marker is left, so the profile stays parked as a whole."""
+    cannot be set the marker is left, so the profile stays parked as a whole.
+
+    Raises ``ProfileFolderError``, before touching anything, for a folder that is a symlink or not
+    directly under ``profiles/``: such a profile stays parked, and every caller logs it."""
     import shutil
     from hermes_cli.profiles import parked_marker_path
 
+    _require_profile_folder(profile_dir)
     state_written = False
     if _read_desired_state(profile_dir) != "running":
         try:
@@ -358,7 +379,7 @@ def unblock_profile(profile_dir: Path) -> UnblockResult:
     if not (marker.exists() or marker.is_symlink()):
         return UnblockResult(running=True, state_written=state_written, marker_removed=None)
     try:
-        if marker.is_dir() and not marker.is_symlink() and marker.parent == profile_dir:
+        if marker.is_dir() and not marker.is_symlink():
             shutil.rmtree(marker)
         else:
             marker.unlink()
