@@ -497,3 +497,51 @@ def test_the_start_check_logs_the_partial_unpark_as_it_really_is(home, monkeypat
     assert f"[frank] ERROR {profile.name}: tool lists valid, set to running, it will start; " \
            "park file not removed, will retry" in out
     assert "stays parked" not in out
+
+
+# -- unblock_profile works only in a real folder directly under profiles/ --------------------------
+
+def _symlinked(home, name="frank-sym-volunteer"):
+    """A valid, parked profile whose folder in profiles/ is a symlink to a folder elsewhere."""
+    real = _valid(home / "elsewhere", name)
+    _parked_and_stopped(real)
+    (real / "gateway.parked").unlink()
+    (real / "gateway.parked").mkdir()  # a directory marker: the case that was removed with rmtree
+    (real / "gateway.parked" / "keep").write_text("x")
+    link = home / "profiles" / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(real, target_is_directory=True)
+    return link, real
+
+
+def test_unblock_refuses_a_symlinked_profile_folder_and_changes_nothing(home):
+    link, real = _symlinked(home)
+    with pytest.raises(profile_policy.ProfileFolderError, match="symlink"):
+        profile_policy.unblock_profile(link)
+    assert (real / "gateway.parked" / "keep").exists() and _state(real) == "stopped"
+
+
+@pytest.mark.parametrize("base", ["profiles/frank-x-admin", "other"], ids=["nested", "outside"])
+def test_unblock_refuses_a_folder_not_directly_under_profiles(home, base):
+    profile = _valid(home / base)  # <base>/profiles/frank-ccc-volunteer
+    _parked_and_stopped(profile)
+    with pytest.raises(profile_policy.ProfileFolderError, match="not directly under"):
+        profile_policy.unblock_profile(profile)
+    assert (profile / "gateway.parked").exists() and _state(profile) == "stopped"
+
+
+def test_unblock_accepts_a_profile_folder_reached_through_dot_dot(home):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    assert profile_policy.unblock_profile(profile / ".." / profile.name).marker_removed is True
+
+
+def test_a_symlinked_profile_folder_stays_parked_and_is_logged_while_the_others_start(home, capsys):
+    link, real = _symlinked(home)
+    other = _valid(home)
+    _parked_and_stopped(other)
+    assert main() == 1
+    out = capsys.readouterr().out
+    assert f"[frank] ERROR {link.name}: tool lists valid but it could not be unparked, it stays parked" in out
+    assert (real / "gateway.parked" / "keep").exists() and _state(real) == "stopped"
+    assert not (other / "gateway.parked").exists() and _state(other) == "running"

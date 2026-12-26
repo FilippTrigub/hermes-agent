@@ -96,7 +96,7 @@ def test_a_start_that_fails_is_still_counted_and_logged(frank, monkeypatch, capl
 
     [line] = _provision_lines(caplog)
     message = line.getMessage()
-    assert "outcome=failed:TimeoutExpired" in message
+    assert "outcome=failed:volunteer=start_timeout" in message
     assert _seconds(message, "admin") == STEP_S and _seconds(message, "volunteer") == 60.0
     assert line.levelno == logging.WARNING  # 67.5 s held
     assert "gateway output" not in caplog.text
@@ -117,7 +117,7 @@ def test_a_refresh_that_stops_a_gateway_counts_the_stop(frank, caplog):
 
     [line] = _provision_lines(caplog)
     message = line.getMessage()
-    assert "kind=refresh" in message and "outcome=failed:HTTPException(500)" in message
+    assert "kind=refresh" in message and "outcome=failed:volunteer=tool_lists_invalid" in message
     # admin: one start; volunteer: the stop of its running gateway, no start.
     assert _seconds(message, "admin") == STEP_S and _seconds(message, "volunteer") == STEP_S
 

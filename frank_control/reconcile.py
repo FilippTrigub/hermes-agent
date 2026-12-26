@@ -194,7 +194,12 @@ class Reconciler:
                 if not check.passed:  # changed again since the round's check: never started
                     _log_failure(check)
                     return set(), {name}
-                result = profile_policy.unblock_profile(profile_dir)
+                try:
+                    result = profile_policy.unblock_profile(profile_dir)
+                except Exception as exc:  # refused or failed: nothing was changed, so it stays parked
+                    logger.error("profile %s: tool lists valid but it could not be unparked, it stays parked: %s",
+                                 name, exc)
+                    return set(), set()
                 (logger.error if result.error else logger.info)("profile %s: %s", name, result.describe())
                 if not result.running:
                     return set(), set()

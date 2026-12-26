@@ -386,3 +386,25 @@ def test_the_interval_is_one_setting_with_an_environment_override(monkeypatch):
     for bad in ("0", "-1", "soon"):
         monkeypatch.setenv("FRANK_RECHECK_INTERVAL_S", bad)
         assert reconcile.recheck_interval_s() == 60.0
+
+
+# -- a profile folder unblock_profile refuses stays parked; the round carries on -------------------
+
+def test_a_symlinked_profile_folder_stays_parked_and_the_next_profile_is_still_recovered(home, caplog):
+    import logging
+    real = _valid(home / "elsewhere", "frank-aaa-admin")
+    profile_policy.block_profile(real, "x")
+    other = _valid(home, "frank-bbb-admin")
+    profile_policy.block_profile(other, "x")
+    (home / "profiles" / "frank-aaa-admin").symlink_to(real, target_is_directory=True)
+    gateways = FakeGateways()
+    loop = _reconciler(home, gateways)
+    caplog.set_level(logging.INFO, logger="frank_control")
+    loop.run_round()  # tries frank-aaa-admin first
+    assert ("start", "frank-aaa-admin") not in gateways.calls
+    assert (real / "gateway.parked").exists() and _state(real) == "stopped"
+    assert "frank-aaa-admin: tool lists valid but it could not be unparked, it stays parked" in caplog.text
+    assert loop.health()["blocked"] == 2
+    loop.run_round()  # the next round moves on to the other one
+    assert ("start", "frank-bbb-admin") in gateways.calls and not (other / "gateway.parked").exists()
+    assert ("start", "frank-aaa-admin") not in gateways.calls and loop.health()["blocked"] == 1
