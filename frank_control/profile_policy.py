@@ -28,8 +28,9 @@ from __future__ import annotations
 import json
 import os
 import sys
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from tools.builtin.files.profile_confinement import FRANK_PROFILE_RE
 
@@ -312,24 +313,95 @@ def block_profile(profile_dir: Path, reason: str) -> None:
         raise OSError("; ".join(failures))
 
 
-def unblock_profile(profile_dir: Path) -> bool:
+class ProfileFolderError(Exception):
+    """The folder is not one ``unblock_profile`` may remove anything from: a symlink, or not directly
+    under ``profiles/``."""
+
+
+def _require_profile_folder(profile_dir: Path) -> None:
+    """A real folder directly under ``<HERMES_HOME>/profiles/``, or ``ProfileFolderError``. The park
+    marker is removed inside it, so a symlinked folder would move that removal elsewhere."""
+    from hermes_constants import get_hermes_home
+
+    if profile_dir.is_symlink():
+        raise ProfileFolderError(f"profile folder {profile_dir.name} is a symlink")
+    root = os.path.realpath(get_hermes_home() / "profiles")
+    if os.path.dirname(os.path.realpath(profile_dir)) != root:
+        raise ProfileFolderError(f"profile folder {profile_dir.name} is not directly under profiles/")
+
+
+@dataclass(frozen=True)
+class UnblockResult:
+    """What ``unblock_profile`` did, so a caller logs what really happens to the gateway.
+
+    ``running``: desired_state is running after the call (the slot will boot it).
+    ``state_written``: this call wrote it. ``marker_removed``: None when there was no marker, False
+    when one is left. ``error``: why a step failed, empty when none did. Holds no config contents.
+    """
+    running: bool
+    state_written: bool
+    marker_removed: Optional[bool]
+    error: str = ""
+
+    @property
+    def changed(self) -> bool:
+        return self.state_written or bool(self.marker_removed)
+
+    def describe(self) -> str:
+        """One log line: what the start check and the re-check loop say about this assistant."""
+        if not self.running:
+            return f"tool lists valid, but running could not be set, it stays parked, will retry: {self.error}"
+        if self.marker_removed is False:
+            return f"tool lists valid, set to running, it will start; park file not removed, will retry: {self.error}"
+        return "tool lists valid, set to running and any park cleared"
+
+
+def unblock_profile(profile_dir: Path) -> UnblockResult:
     """After a passing check: let the gateway start (desired_state running, set first) and then clear
     any park marker, whoever wrote it and whatever it is. Nobody parks an assistant by hand; a broken
-    one recovers on its own. True when anything changed."""
+    one recovers on its own. A step that fails is reported in the result, not raised; when running
+    cannot be set the marker is left, so the profile stays parked as a whole.
+
+    Raises ``ProfileFolderError``, before touching anything, for a folder that is a symlink or not
+    directly under ``profiles/``: such a profile stays parked, and every caller logs it."""
     import shutil
     from hermes_cli.profiles import parked_marker_path
 
-    changed = _read_desired_state(profile_dir) != "running"
-    if changed:
-        _set_desired_state(profile_dir, "running")
+    _require_profile_folder(profile_dir)
+    state_written = False
+    if _read_desired_state(profile_dir) != "running":
+        try:
+            _set_desired_state(profile_dir, "running")
+        except OSError as exc:
+            return UnblockResult(running=False, state_written=False, marker_removed=None, error=str(exc))
+        state_written = True
     marker = parked_marker_path(profile_dir)
-    if marker.is_dir() and not marker.is_symlink() and marker.parent == profile_dir:
-        shutil.rmtree(marker)
-        changed = True
-    elif marker.exists() or marker.is_symlink():
-        marker.unlink()
-        changed = True
-    return changed
+    if not (marker.exists() or marker.is_symlink()):
+        return UnblockResult(running=True, state_written=state_written, marker_removed=None)
+    try:
+        if marker.is_dir() and not marker.is_symlink():
+            shutil.rmtree(marker)
+        else:
+            marker.unlink()
+    except OSError as exc:
+        return UnblockResult(running=True, state_written=state_written, marker_removed=False, error=str(exc))
+    return UnblockResult(running=True, state_written=state_written, marker_removed=True)
+
+
+def is_blocked(profile_dir: Path) -> bool:
+    """A park marker is present, or desired_state is anything but running (the slot will not boot)."""
+    from hermes_cli.profiles import parked_marker_path
+
+    marker = parked_marker_path(profile_dir)
+    return marker.exists() or marker.is_symlink() or _read_desired_state(profile_dir) != "running"
+
+
+def is_fully_blocked(profile_dir: Path) -> bool:
+    """Both block steps are on disk: desired_state stopped and a park marker."""
+    from hermes_cli.profiles import parked_marker_path
+
+    marker = parked_marker_path(profile_dir)
+    return (marker.exists() or marker.is_symlink()) and _read_desired_state(profile_dir) == "stopped"
 
 
 def _read_desired_state(profile_dir: Path) -> Any:
@@ -340,15 +412,18 @@ def _read_desired_state(profile_dir: Path) -> Any:
     return data.get("desired_state") if isinstance(data, dict) else None
 
 
+def frank_profile_dirs(profiles_root: Path) -> list[Path]:
+    """Every frank profile folder under ``profiles_root``, sorted by name."""
+    return [d for d in sorted(profiles_root.glob("frank-*")) if _FRANK_PROFILE_RE.match(d.name) and d.is_dir()]
+
+
 def main() -> int:
     """Apply and verify the policy of every frank profile. A profile that fails either is blocked
     from starting (see ``block_profile``); the others carry on. Exit status 1 when any failed."""
     from hermes_constants import get_hermes_home
 
     failed = 0
-    for profile_dir in sorted((get_hermes_home() / "profiles").glob("frank-*")):
-        if not _FRANK_PROFILE_RE.match(profile_dir.name) or not profile_dir.is_dir():
-            continue
+    for profile_dir in frank_profile_dirs(get_hermes_home() / "profiles"):
         try:
             if not (profile_dir / "config.yaml").is_file():
                 raise ToolListError("config.yaml is missing")
@@ -357,8 +432,12 @@ def main() -> int:
             if updates:
                 print(f"[frank] {profile_dir.name}: set {', '.join(sorted(updates))}")
             try:
-                if unblock_profile(profile_dir):
-                    print(f"[frank] {profile_dir.name}: tool lists valid, set to running and any park cleared")
+                unblocked = unblock_profile(profile_dir)
+                if unblocked.error:
+                    failed += 1
+                    print(f"[frank] ERROR {profile_dir.name}: {unblocked.describe()}", flush=True)
+                elif unblocked.changed:
+                    print(f"[frank] {profile_dir.name}: {unblocked.describe()}")
             except Exception as unpark_exc:  # valid lists, but it stays parked: fail closed
                 failed += 1
                 print(f"[frank] ERROR {profile_dir.name}: tool lists valid but it could not be unparked, "

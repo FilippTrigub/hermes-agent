@@ -117,3 +117,11 @@ docker exec -e HERMES_NONINTERACTIVE=1 quincy-hermes \
 ```
 
 Run the curl from inside the container (`docker exec quincy-hermes sh -c '...'`) so `FRANK_PROVISION_SECRET` never leaves the VM. Note `gateway.pid` under a profile directory is not a reliable liveness signal — the gateways are s6 services, and the file read stale for every profile while all eight were in fact serving. Check liveness with a `/frank/chat` request instead.
+
+**Held time.** Gateway start and stop (and the multiplexer rescan before a start) run synchronously on frank-control's event loop, so while they run every other campaign's streaming chat waits. Each provision response carries `held_seconds`, the total time spent in those calls (the wait for the new gateways to listen is awaited and not counted), and frank-control logs one line per provision:
+
+```
+frank provision: campaign=<uuid> kind=refresh held=14.212s admin=frank-<uuid>-admin:7.031s volunteer=frank-<uuid>-volunteer:7.181s outcome=ok
+```
+
+The line is INFO, or WARNING when `held` is above 20 s. A failed or timed-out start is still counted; `outcome` is `failed:<exception type>`. Read them with `docker logs quincy-hermes 2>&1 | grep 'frank provision:'`.

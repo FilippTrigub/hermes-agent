@@ -432,3 +432,116 @@ def test_a_failed_unpark_is_reported_as_such_and_the_profile_stays_parked(home, 
     assert "could not be unparked" in out and "state file is read-only" in out
     assert "tool lists not applied" not in out
     assert (profile / "gateway.parked").exists()
+
+
+# -- unblock_profile reports what it really did ----------------------------------------------------
+
+def _parked_and_stopped(profile):
+    (profile / "gateway.parked").write_text("frank: tool lists could not be applied: x\n")
+    (profile / "gateway_state.json").write_text(json.dumps({"desired_state": "stopped"}))
+
+
+def _marker_cannot_be_removed(monkeypatch):
+    real_unlink = Path.unlink
+
+    def refuse(self, *a, **k):
+        if self.name == "gateway.parked":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_unlink(self, *a, **k)
+    monkeypatch.setattr(Path, "unlink", refuse)
+
+
+def test_an_unpark_reports_the_state_set_and_the_marker_removed(home):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    result = profile_policy.unblock_profile(profile)
+    assert (result.running, result.state_written, result.marker_removed, result.error) == (True, True, True, "")
+    assert result.changed and result.describe() == "tool lists valid, set to running and any park cleared"
+
+
+def test_an_unpark_with_nothing_to_do_changes_nothing(home):
+    result = profile_policy.unblock_profile(_valid(home))
+    assert (result.running, result.state_written, result.marker_removed, result.changed) == (True, False, None, False)
+
+
+def test_a_marker_that_cannot_be_removed_is_reported_as_starting_and_retried(home, monkeypatch):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    _marker_cannot_be_removed(monkeypatch)
+    result = profile_policy.unblock_profile(profile)
+    assert result.running and result.marker_removed is False and "Permission denied" in result.error
+    assert _state(profile) == "running" and (profile / "gateway.parked").exists()
+    line = result.describe()
+    assert "set to running, it will start" in line and "park file not removed, will retry" in line
+
+
+def test_a_state_that_cannot_be_set_leaves_the_marker_and_says_it_stays_parked(home, monkeypatch):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+
+    def cannot_set(profile_dir, desired):
+        raise OSError(30, "Read-only file system")
+    monkeypatch.setattr(profile_policy, "_set_desired_state", cannot_set)
+    result = profile_policy.unblock_profile(profile)
+    assert not result.running and result.marker_removed is None and "Read-only" in result.error
+    assert (profile / "gateway.parked").exists()
+    assert "stays parked" in result.describe()
+
+
+def test_the_start_check_logs_the_partial_unpark_as_it_really_is(home, monkeypatch, capsys):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    _marker_cannot_be_removed(monkeypatch)
+    assert main() == 1
+    out = capsys.readouterr().out
+    assert f"[frank] ERROR {profile.name}: tool lists valid, set to running, it will start; " \
+           "park file not removed, will retry" in out
+    assert "stays parked" not in out
+
+
+# -- unblock_profile works only in a real folder directly under profiles/ --------------------------
+
+def _symlinked(home, name="frank-sym-volunteer"):
+    """A valid, parked profile whose folder in profiles/ is a symlink to a folder elsewhere."""
+    real = _valid(home / "elsewhere", name)
+    _parked_and_stopped(real)
+    (real / "gateway.parked").unlink()
+    (real / "gateway.parked").mkdir()  # a directory marker: the case that was removed with rmtree
+    (real / "gateway.parked" / "keep").write_text("x")
+    link = home / "profiles" / name
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(real, target_is_directory=True)
+    return link, real
+
+
+def test_unblock_refuses_a_symlinked_profile_folder_and_changes_nothing(home):
+    link, real = _symlinked(home)
+    with pytest.raises(profile_policy.ProfileFolderError, match="symlink"):
+        profile_policy.unblock_profile(link)
+    assert (real / "gateway.parked" / "keep").exists() and _state(real) == "stopped"
+
+
+@pytest.mark.parametrize("base", ["profiles/frank-x-admin", "other"], ids=["nested", "outside"])
+def test_unblock_refuses_a_folder_not_directly_under_profiles(home, base):
+    profile = _valid(home / base)  # <base>/profiles/frank-ccc-volunteer
+    _parked_and_stopped(profile)
+    with pytest.raises(profile_policy.ProfileFolderError, match="not directly under"):
+        profile_policy.unblock_profile(profile)
+    assert (profile / "gateway.parked").exists() and _state(profile) == "stopped"
+
+
+def test_unblock_accepts_a_profile_folder_reached_through_dot_dot(home):
+    profile = _valid(home)
+    _parked_and_stopped(profile)
+    assert profile_policy.unblock_profile(profile / ".." / profile.name).marker_removed is True
+
+
+def test_a_symlinked_profile_folder_stays_parked_and_is_logged_while_the_others_start(home, capsys):
+    link, real = _symlinked(home)
+    other = _valid(home)
+    _parked_and_stopped(other)
+    assert main() == 1
+    out = capsys.readouterr().out
+    assert f"[frank] ERROR {link.name}: tool lists valid but it could not be unparked, it stays parked" in out
+    assert (real / "gateway.parked" / "keep").exists() and _state(real) == "stopped"
+    assert not (other / "gateway.parked").exists() and _state(other) == "running"

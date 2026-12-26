@@ -44,23 +44,56 @@ import logging
 import os
 import re
 import secrets
+import socket
 import subprocess
 import sys
 import time
+from contextlib import asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from frank_control import profile_policy
+from frank_control import profile_policy, reconcile
 from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_policy
 
 logger = logging.getLogger("frank_control")
 
-app = FastAPI(title="frank-control")
+
+def _configure_logging() -> None:
+    """Write this service's INFO lines to stderr (the container log).
+
+    uvicorn configures only its own loggers, and with no handler Python prints WARNING and above
+    only. Skipped when something already attached a handler, so lines are never doubled.
+    """
+    if logger.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+
+_configure_logging()
+
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    # The first round finishes before uvicorn accepts a request, so a gateway left on failing lists by
+    # a frank-control restart is stopped before any provision or chat is served.
+    await _recheck_once()
+    task = asyncio.create_task(_recheck_forever())
+    try:
+        yield
+    finally:
+        task.cancel()
+
+
+app = FastAPI(title="frank-control", lifespan=_lifespan)
 
 # ---------------------------------------------------------------------------
 # Auth
@@ -164,6 +197,9 @@ def _used_ports() -> set[int]:
 
 
 def _allocate_port() -> int:
+    # Runs on the single event loop, and nothing awaits between this read and the caller's
+    # _write_env, so two provisions cannot pick the same port. Moving provisioning to a thread
+    # needs a lock around the read-allocate-write sequence first.
     used = _used_ports()
     for port in _PORT_RANGE:
         if port not in used:
@@ -330,6 +366,10 @@ def _write_mcp_and_model(
 
 
 def _start_gateway(profile_name: str) -> None:
+    # Blocking on purpose: provisioning runs on the single event loop with no await between port
+    # read and write (see _allocate_port). Do not move this to a thread without a lock around the
+    # provision body. While it runs, other requests wait; provision() logs how long.
+    #
     # create_profile announces the new profile to the host gateway before its config.yaml says
     # `gateway.standalone`, so the host may have adopted it; `gateway start` refuses a profile the
     # host still lists. This rescan makes the host re-read the config and let go of it.
@@ -346,36 +386,141 @@ def _start_gateway(profile_name: str) -> None:
 
 
 def _stop_gateway(profile_name: str) -> bool:
-    """``hermes -p <profile> gateway stop``; False when it failed or hung."""
-    # --yes interrupts live turns: without it the stop refuses while a chat is in flight and no tty
-    # is attached, the normal case under traffic, and the gateway keeps serving.
-    cmd = [sys.executable, "-m", "hermes_cli.main", "-p", profile_name, "gateway", "stop", "--yes"]
+    """Take the profile's s6 slot down (``s6-svc -d``: SIGTERM, live turns end, s6 does not restart
+    it); False when that failed. Needs no disk: the state writes around it are best effort."""
+    from hermes_cli.service_manager import S6_SERVICE_PREFIX, S6Error, S6ServiceManager
+
     try:
-        done = subprocess.run(cmd, check=False, env={**os.environ, "HERMES_NONINTERACTIVE": "1"}, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+        S6ServiceManager().stop(f"{S6_SERVICE_PREFIX}{profile_name}")
+    except (S6Error, OSError, ValueError, subprocess.SubprocessError):
         return False
-    return done.returncode == 0
+    return True
 
 
-def _verify_or_block(profile_dir: Path, *, running: bool) -> None:
-    """The container-start check, before a gateway runs on these lists (SEC-5): a profile whose tool
-    lists fail it is parked (and its running gateway stopped) and the request answers 500."""
-    from frank_control import profile_policy
+def _gateway_up(profile_name: str) -> bool:
+    """``s6-svstat``: is the profile's gateway process up? Unknown counts as up, so a failing profile
+    is still stopped."""
+    from hermes_cli.service_manager import S6_SERVICE_PREFIX, S6ServiceManager
 
     try:
-        profile_policy.verify_tool_lists(profile_dir)
-    except Exception as exc:
-        logger.error("profile %s: tool lists not applied, its gateway will not run: %s", profile_dir.name, exc)
-        detail = f"profile {profile_dir.name}: tool lists could not be applied"
+        return S6ServiceManager().is_running(f"{S6_SERVICE_PREFIX}{profile_name}")
+    except Exception:  # health: allow BLE001 -- unknown counts as up, so the stop still runs
+        return True
+
+
+_LISTEN_PROBE_TIMEOUT_S = 0.5
+
+
+def _gateway_listening(profile_dir: Path) -> bool:
+    """Whether the profile's own port accepts a connection: no child process. Unknown counts as up."""
+    try:
+        port = int(_read_env(profile_dir).get("API_SERVER_PORT", ""))
+    except (OSError, ValueError):
+        return True
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=_LISTEN_PROBE_TIMEOUT_S):
+            return True
+    except OSError:
+        return False
+
+
+class _RoleFailed(Exception):
+    """One role could not be provisioned. ``code`` is the fixed label the response carries for it;
+    the details go to the service log only."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _verify_or_block(profile_dir: Path, *, running: bool, timer: Optional[_HeldTimer] = None,
+                     role: str = "") -> None:
+    """The container-start check, before a gateway runs on these lists (SEC-5): a profile whose tool
+    lists fail it has its running gateway stopped and is parked, and the role fails with
+    ``tool_lists_invalid`` (``park_failed`` when it could not be parked, ``stop_failed`` when its
+    gateway may still serve). The same per-profile check as the re-check loop
+    (``reconcile.check_profile``); the caller holds ``reconcile.profile_lock``.
+
+    ``timer``/``role``: when given, the gateway stop is counted as held time for that role."""
+    check = reconcile.check_profile(
+        profile_dir,
+        stop_if=lambda: running,
+        stop=lambda name: _stop_gateway(name),
+        held=(lambda: timer.held(role)) if timer else nullcontext,
+    )
+    if check.passed:
+        return
+    logger.error("profile %s: tool lists not applied, its gateway will not run: %s", check.name, check.reason)
+    code = "tool_lists_invalid"
+    if check.block_error:
+        logger.error("profile %s: could not be parked: %s", check.name, check.block_error)
+        code = "park_failed"
+    if check.stopped is False:
+        logger.error("profile %s: its gateway could not be stopped and may still serve", check.name)
+        code = "stop_failed"
+    raise _RoleFailed(code)
+
+
+# ---------------------------------------------------------------------------
+# Held-time accounting for blocking gateway calls
+# ---------------------------------------------------------------------------
+
+# A provision that held the request thread longer than this logs at WARNING.
+_HELD_WARN_S = 20.0
+
+
+class _HeldTimer:
+    """Seconds spent in blocking calls (gateway start/stop, multiplexer rescan), per role.
+
+    Wrap each blocking call in ``with timer.held(role):``. The time is added in a ``finally``, so a
+    call that raises or times out is still counted.
+    """
+
+    def __init__(self) -> None:
+        self.seconds: dict[str, float] = {}
+
+    @contextmanager
+    def held(self, role: str) -> Iterator[None]:
+        started = time.monotonic()
         try:
-            profile_policy.block_profile(profile_dir, str(exc))
-        except Exception as block_exc:  # the stop below must still run
-            logger.error("profile %s: could not be parked: %s", profile_dir.name, block_exc)
-            detail += f"; it could not be parked ({block_exc})"
-        if running and not _stop_gateway(profile_dir.name):
-            logger.error("profile %s: its gateway could not be stopped and may still serve", profile_dir.name)
-            detail += "; its gateway could not be stopped and may still serve until restarted"
-        raise HTTPException(status_code=500, detail=detail) from exc
+            yield
+        finally:
+            self.seconds[role] = self.seconds.get(role, 0.0) + (time.monotonic() - started)
+
+    @property
+    def total(self) -> float:
+        return sum(self.seconds.values())
+
+
+def _outcome(exc: Optional[BaseException], failures: Optional[dict[str, str]] = None) -> str:
+    """A short outcome label: the failed roles' codes, or the exception's type only, never its
+    message or command output."""
+    if failures:
+        return "failed:" + ",".join(f"{role}={code}" for role, code in failures.items())
+    if exc is None:
+        return "ok"
+    if isinstance(exc, HTTPException):
+        return f"failed:HTTPException({exc.status_code})"
+    return f"failed:{type(exc).__name__}"
+
+
+def _log_provision(*, kind: str, campaign_slug: str, profiles: dict[str, str], timer: _HeldTimer,
+                   exc: Optional[BaseException], failures: Optional[dict[str, str]] = None) -> None:
+    """One line per provision: kind, profile names, held seconds per role, outcome.
+
+    ``profiles`` maps role to profile name; ``failures`` maps a failed role to its code. Logs no
+    keys, environment or command output.
+    """
+    total = timer.total
+    per_role = " ".join(
+        f"{role}={name}:{timer.seconds.get(role, 0.0):.3f}s" for role, name in profiles.items()
+    )
+    level = logging.WARNING if total > _HELD_WARN_S else logging.INFO
+    logger.log(
+        level,
+        "frank provision: campaign=%s kind=%s held=%.3fs %s outcome=%s",
+        campaign_slug, kind, total, per_role, _outcome(exc, failures),
+    )
 
 
 # A v1 gateway takes 10 to 20 s to listen on the VM's two cores.
@@ -421,62 +566,176 @@ class ProvisionRequest(BaseModel):
 
 
 @app.post("/frank/provision")
-async def provision(body: ProvisionRequest, request: Request) -> dict[str, Any]:
+async def provision(body: ProvisionRequest, request: Request) -> Any:
+    """Each role is provisioned on its own: a failure in one never skips the other. All passing, the
+    answer is ``{"ok": true, "campaign_id", "profiles", "held_seconds"}``. Any role failing, it is a
+    500 with ``{"ok": false, "campaign_id", "roles": [{"role", "ok", "code"?}]}``: fixed codes only,
+    never exception text or command output (those go to the service log)."""
     _check_auth(request)
     from hermes_cli import profiles as profiles_mod
 
     slug = _validate_slug(body.campaign_slug)
+    timer = _HeldTimer()
+    failure: Optional[BaseException] = None
+    failures: dict[str, str] = {}
+    try:
+        created, started_ports, failures = _provision_roles(body, slug, timer, profiles_mod)
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _log_provision(
+            kind="refresh" if body.refresh else "create",
+            campaign_slug=slug,
+            profiles={role: _profile_name(slug, role) for role in _ROLES},
+            timer=timer,
+            exc=failure,
+            failures=failures,
+        )
+
+    # Only the gateways this call started. The listen-wait awaits, so it does not hold other
+    # requests and is not counted.
+    await _wait_until_listening(started_ports)
+    if failures:
+        return JSONResponse(status_code=500, content={
+            "ok": False,
+            "campaign_id": body.campaign_id,
+            "roles": [
+                {"role": role, "ok": False, "code": failures[role]} if role in failures
+                else {"role": role, "ok": True}
+                for role in _ROLES
+            ],
+        })
+    return {
+        "ok": True,
+        "campaign_id": body.campaign_id,
+        "profiles": created,
+        "held_seconds": round(timer.total, 3),
+    }
+
+
+def _provision_roles(
+    body: ProvisionRequest, slug: str, timer: _HeldTimer, profiles_mod: Any
+) -> tuple[dict[str, Any], list[int], dict[str, str]]:
+    """Create, or refresh, each role's profile and start its gateway; blocking calls are timed.
+
+    Returns (each passing role's response entry, the ports of the gateways started, each failed
+    role's code). One role's failure never skips the other."""
     created: dict[str, Any] = {}
-    restarted_ports: list[int] = []
+    started_ports: list[int] = []
+    failures: dict[str, str] = {}
     for role in _ROLES:
         name = _profile_name(slug, role)
-        if profiles_mod.profile_exists(name):
-            if body.refresh:
-                _refresh_profile(profiles_mod.get_profile_dir(name), role, slug)
-                _verify_or_block(profiles_mod.get_profile_dir(name), running=True)
-                # Passing, it counts as a start: any park is cleared and the gateway started. `gateway
-                # start` on a slot that is already up does nothing, so this also recovers a profile
-                # left stopped by a failed start or a crash right after an unpark.
-                profile_policy.unblock_profile(profiles_mod.get_profile_dir(name))
-                _start_gateway(name)
-                port = _read_env(profiles_mod.get_profile_dir(name)).get("API_SERVER_PORT")
-                if port and port.isdigit():
-                    restarted_ports.append(int(port))
-                created[role] = {"name": name, "already_existed": True, "refreshed": True}
-            else:
-                created[role] = {"name": name, "already_existed": True}
-            # Note a refresh is not fully live until that gateway is restarted if the tool
-            # allowlist changed — see _refresh_profile. Prompt-only changes need nothing.
+        try:
+            # The re-check loop holds the same lock while it checks this profile, so it never sees
+            # one half written, and never stops or starts it in the middle of this.
+            with reconcile.profile_lock(name):
+                created[role], started_port = _provision_role(body, slug, role, name, timer, profiles_mod)
+        except _RoleFailed as exc:
+            failures[role] = exc.code
             continue
+        except Exception as exc:  # health: allow BLE001 -- one role's error never skips the other
+            logger.error("profile %s: provisioning failed (%s)", name, type(exc).__name__, exc_info=True)
+            failures[role] = "provision_failed"
+            continue
+        if started_port is not None:
+            started_ports.append(started_port)
+    return created, started_ports, failures
 
-        path = profiles_mod.create_profile(
-            name=name,
-            clone_from=None,
-            clone_config=False,
-            no_skills=True,
-            seed_model=False,  # the model comes from FRANK_MODEL_*, never from the root profile
-            description=f"Frank campaign {slug} ({role})",
-        )
-        _write_soul(path, role, slug)
-        tools = ADMIN_TOOLS if role == "admin" else VOLUNTEER_TOOLS
-        _write_mcp_and_model(
-            path, mcp_url=body.mcp_url, mcp_api_key=body.mcp_api_key, tools_include=tools
-        )
-        apply_profile_policy(path)
-        # Port and key first: a profile parked by the check below is complete, so the refresh or
-        # start that later finds its lists valid brings up a servable gateway.
-        port = _allocate_port()
-        _write_env(path, {
-            "API_SERVER_HOST": "127.0.0.1",
-            "API_SERVER_PORT": str(port),
-            "API_SERVER_KEY": secrets.token_urlsafe(32),
-        })
-        _verify_or_block(path, running=False)
-        _start_gateway(name)
-        created[role] = {"name": name, "already_existed": False, "port": port}
 
-    await _wait_until_listening([p["port"] for p in created.values() if "port" in p] + restarted_ports)
-    return {"ok": True, "campaign_id": body.campaign_id, "profiles": created}
+def _provision_role(
+    body: ProvisionRequest, slug: str, role: str, name: str, timer: _HeldTimer, profiles_mod: Any
+) -> tuple[dict[str, Any], Optional[int]]:
+    """One role: (its entry in the response, the port of the gateway this call started, if any).
+    Raises ``_RoleFailed`` with the role's code."""
+    if profiles_mod.profile_exists(name):
+        profile_dir = profiles_mod.get_profile_dir(name)
+        if body.refresh:
+            _refresh_profile(profile_dir, role, slug)
+            running = True
+        else:
+            # A healthy profile is a no-op: no write and no start. One whose gateway is down or that
+            # is still blocked (a first start that failed, a park) is checked and started, as on a
+            # refresh, so a plain retry recovers it.
+            running = _gateway_up(name)
+            if running and not profile_policy.is_blocked(profile_dir):
+                return {"name": name, "already_existed": True}, None
+        # Note a refresh is not fully live until that gateway is restarted if the tool allowlist
+        # changed — see _refresh_profile. Prompt-only changes need nothing.
+        entry = {"name": name, "already_existed": True, **({"refreshed": True} if body.refresh else {})}
+        return entry, _check_and_start(profile_dir, name, role, timer, running=running, unpark=True)
+
+    path = profiles_mod.create_profile(
+        name=name,
+        clone_from=None,
+        clone_config=False,
+        no_skills=True,
+        seed_model=False,  # the model comes from FRANK_MODEL_*, never from the root profile
+        description=f"Frank campaign {slug} ({role})",
+    )
+    _write_soul(path, role, slug)
+    tools = ADMIN_TOOLS if role == "admin" else VOLUNTEER_TOOLS
+    _write_mcp_and_model(
+        path, mcp_url=body.mcp_url, mcp_api_key=body.mcp_api_key, tools_include=tools
+    )
+    apply_profile_policy(path)
+    # Port and key first: a profile parked by the check below is complete, so the refresh or
+    # start that later finds its lists valid brings up a servable gateway.
+    port = _allocate_port()
+    _write_env(path, {
+        "API_SERVER_HOST": "127.0.0.1",
+        "API_SERVER_PORT": str(port),
+        "API_SERVER_KEY": secrets.token_urlsafe(32),
+    })
+    _check_and_start(path, name, role, timer, running=False, unpark=False)
+    return {"name": name, "already_existed": False, "port": port}, port
+
+
+def _check_and_start(profile_dir: Path, name: str, role: str, timer: _HeldTimer, *, running: bool,
+                     unpark: bool) -> Optional[int]:
+    """Verify the lists (parking and stopping on failure), clear any park when ``unpark``, then
+    start the gateway. Returns its port. ``gateway start`` on a slot that is already up does
+    nothing, so this also recovers a profile left stopped by a failed start or a crash.
+
+    A new profile is not unparked: until its first start succeeds it has no ``desired_state``, so
+    the re-check loop still counts it as blocked and starts it if nobody retries."""
+    _verify_or_block(profile_dir, running=running, timer=timer, role=role)
+    unblocked = _unblock(profile_dir, name) if unpark else None
+    _start_role_gateway(name, role, timer)
+    if unblocked is not None and unblocked.error:  # running, so it started; the loop removes the file
+        raise _RoleFailed("park_not_removed")
+    port = _read_env(profile_dir).get("API_SERVER_PORT")
+    return int(port) if port and port.isdigit() else None
+
+
+def _unblock(profile_dir: Path, name: str) -> profile_policy.UnblockResult:
+    """Passing lists count as a start: running set and any park cleared. A profile that could not be
+    set to running stays parked and the role fails with ``unpark_failed``."""
+    try:
+        unblocked = profile_policy.unblock_profile(profile_dir)
+    except Exception as exc:  # health: allow BLE001 -- refused or failed: it stays parked, fail closed
+        logger.error("profile %s: tool lists valid but it could not be unparked, it stays parked: %s", name, exc)
+        raise _RoleFailed("unpark_failed") from None
+    if unblocked.changed or unblocked.error:
+        log = logger.error if unblocked.error else logger.info
+        log("profile %s: %s", name, unblocked.describe())
+    if not unblocked.running:
+        raise _RoleFailed("unpark_failed")
+    return unblocked
+
+
+def _start_role_gateway(name: str, role: str, timer: _HeldTimer) -> None:
+    """``gateway start``, counted as held time for the role. A failure is logged by type only: the
+    command's own output already went to the container log."""
+    try:
+        with timer.held(role):
+            _start_gateway(name)
+    except subprocess.TimeoutExpired:
+        logger.error("profile %s: gateway start timed out", name)
+        raise _RoleFailed("start_timeout") from None
+    except Exception as exc:  # health: allow BLE001 -- reported as start_failed; the other role carries on
+        logger.error("profile %s: gateway start failed (%s)", name, type(exc).__name__)
+        raise _RoleFailed("start_failed") from None
 
 
 # ---------------------------------------------------------------------------
@@ -544,6 +803,39 @@ async def chat(payload: ChatRequest, request: Request):
     return StreamingResponse(_relay(), media_type="text/event-stream")
 
 
+# ---------------------------------------------------------------------------
+# The re-check loop (frank_control/reconcile.py) and GET /health
+# ---------------------------------------------------------------------------
+
+# Late-bound, so a test that replaces one of these module functions replaces it here too.
+_reconciler = reconcile.Reconciler(
+    lambda: _profiles_root(),
+    reconcile.Gateway(
+        is_up=lambda name: _gateway_up(name),
+        is_listening=lambda profile_dir: _gateway_listening(profile_dir),
+        stop=lambda name: _stop_gateway(name),
+        start=lambda name: _start_gateway(name),
+    ),
+    clock=lambda: time.monotonic(),
+)
+
+
+async def _recheck_once() -> None:
+    """One round in a worker thread: its gateway stops and starts are child processes."""
+    try:
+        await asyncio.to_thread(_reconciler.run_round)
+    except Exception:
+        logger.exception("tool-list re-check round failed")
+
+
+async def _recheck_forever() -> None:
+    while True:
+        await asyncio.sleep(reconcile.recheck_interval_s())
+        await _recheck_once()
+
+
 @app.get("/health")
-async def health() -> dict[str, bool]:
-    return {"ok": True}
+async def health() -> dict[str, Any]:
+    """Public: counts only, never profile names. ``blocked``: profiles the last round left blocked;
+    ``checked_age_s``: seconds since that round completed (since start when none has)."""
+    return _reconciler.health()
