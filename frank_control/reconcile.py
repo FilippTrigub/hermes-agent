@@ -196,11 +196,13 @@ class Reconciler:
                     return set(), {name}
                 result = profile_policy.unblock_profile(profile_dir)
                 (logger.error if result.error else logger.info)("profile %s: %s", name, result.describe())
-                if result.running:
-                    try:
-                        self._gateway.start(name)
-                    except Exception:  # still decides below whether it stays blocked
-                        logger.exception("profile %s: its gateway could not be started", name)
+                if not result.running:
+                    return set(), set()
+                try:
+                    self._gateway.start(name)
+                except Exception:  # stays blocked in memory, so a later round tries again
+                    logger.exception("profile %s: its gateway could not be started, will retry", name)
+                    return set(), set()
                 return (set() if profile_policy.is_blocked(profile_dir) else {name}), set()
         except Exception:  # one profile's error never stops the loop
             logger.exception("profile %s: recovery failed", name)

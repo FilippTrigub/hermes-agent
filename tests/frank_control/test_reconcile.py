@@ -38,7 +38,8 @@ class FakeGateways:
         self.up.add(name)
 
     def gateway(self):
-        return reconcile.Gateway(is_up=self.is_up, is_listening=self.is_listening, stop=self.stop, start=self.start)
+        return reconcile.Gateway(is_up=lambda n: self.is_up(n), is_listening=lambda d: self.is_listening(d),
+                                 stop=lambda n: self.stop(n), start=lambda n: self.start(n))
 
 
 @pytest.fixture
@@ -283,6 +284,26 @@ def test_a_gateway_stopped_on_a_read_only_folder_starts_again_once_the_lists_pas
     loop.run_round()
     assert "frank-aaa-admin" not in gateways.up and not profile_policy.is_blocked(profile)
     _fix(profile)
+    loop.run_round()
+    assert "frank-aaa-admin" in gateways.up and loop.health()["blocked"] == 0
+
+
+def test_a_start_that_fails_is_tried_again_next_round(home):
+    profile = _valid(home, "frank-aaa-admin")
+    gateways = FakeGateways(up={"frank-aaa-admin"})
+    _break(profile)
+    loop = _reconciler(home, gateways)
+    loop.run_round()
+    _fix(profile)
+    real_start = gateways.start
+
+    def fail(name):
+        gateways.calls.append(("start", name))
+        raise RuntimeError("gateway start timed out")
+    gateways.start = fail
+    loop.run_round()
+    assert loop.health()["blocked"] == 1 and "frank-aaa-admin" not in gateways.up
+    gateways.start = real_start
     loop.run_round()
     assert "frank-aaa-admin" in gateways.up and loop.health()["blocked"] == 0
 
