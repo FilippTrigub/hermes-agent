@@ -33,12 +33,13 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | ID | Behaviour | Source | Test |
 |---|---|---|---|
 | API-1 | `GET /health` answers `200` without auth, with exactly `{"ok": true, "blocked": <count>, "checked_age_s": <seconds>}`: how many assistants the last re-check round left blocked (SEC-5), and how long ago that round completed (since frank-control started when none has). Read from memory, no names. | app.py `health` | `test_health_is_open_and_counts_only` |
-| API-2 | Provision and chat answer `401 {"detail": "unauthenticated"}` unless the bearer equals `FRANK_PROVISION_SECRET` exactly, and do nothing. | app.py:82 | `test_wrong_or_missing_bearer_is_401` |
+| API-2 | Provision, chat and capacity answer `401 {"detail": "unauthenticated"}` unless the bearer equals `FRANK_PROVISION_SECRET` exactly, and do nothing. | app.py:82 | `test_wrong_or_missing_bearer_is_401`; capacity, unit: `tests/frank_control/test_capacity.py` |
 | API-3 | A server secret that is unset or under 43 characters gives 503, never open access. | app.py:67 | `test_unusable_server_secret_is_503_never_open` |
 | API-4 | An invalid slug or a role other than admin/volunteer gives 400. | app.py:152, 159 | `test_bad_slug_or_role_is_400` |
 | API-5 | Chat for a missing profile gives `404 {"detail": "profile frank-<slug>-<role> not provisioned"}`. frank-ingest matches the status and the words "not provisioned" to repair the campaign. | app.py:439; client:28 | `test_unprovisioned_profile_is_the_404_frank_ingest_matches_on` |
 | API-6 | A profile without a port or key gives 409. | app.py:445 | `test_profile_without_api_server_settings_is_409` |
 | API-7 | Chat answers 400 `invalid session_key` for a `session_key` that is not `web:<positive integer>`, before anything is proxied. The key names whose chat it is, whose sessions search reads and which user frank-ingest attributes a tool call to. | decision 2026-12-24 | `test_a_session_key_that_is_not_a_signed_in_user_is_400`; unit: `tests/frank_control/test_chat_session_key.py` |
+| API-8 | `GET /frank/capacity` answers exactly `{"mem_available_bytes", "cap", "used", "gateways_running"}`: the host's available memory, the campaign cap (`null` when it is off), campaigns with an admin profile, and campaign gateways whose process is up. | `frank_control/app.py` `host_capacity` | unit: `tests/frank_control/test_capacity.py` |
 
 ## Provisioning
 
@@ -52,6 +53,7 @@ Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 | PROV-6 | Provisioning does not need the model endpoint to answer. | app.py:313 | `test_provisioning_does_not_need_the_model_endpoint` |
 | PROV-7 | Provisioning one campaign does not stall another's chat for more than a few seconds. | app.py is one process | `test_other_campaigns_can_chat_while_one_is_being_provisioned` |
 | PROV-8 | Each role is provisioned on its own, on creation and refresh: a failure in one never skips the other. With any role failing the answer is 500 `{"ok": false, "campaign_id", "roles": [{"role", "ok", "code"}]}` (`code` only on a failed role: `start_failed`, `start_timeout`, `tool_lists_invalid`, `park_failed`, `stop_failed`, `unpark_failed`, `park_not_removed`, `provision_failed`), never exception text or command output; details go to the service log. Only gateways that started are waited on. | `frank_control/app.py` `provision` | unit: `tests/frank_control/test_provision_tool_lists.py` |
+| PROV-9 | A host holds at most `FRANK_MAX_CAMPAIGNS` campaigns (missing or invalid: 7; `0`: no cap). A campaign with neither profile gets 503 `{"detail": {"reason": "capacity", "cap", "used"}}` once the cap is reached, and nothing is created. A campaign with either profile, and any `refresh: true`, passes. | `frank_control/capacity.py`, `app.py` `_check_capacity` | unit: `tests/frank_control/test_capacity.py` |
 | PORT-1 | Ports come from 21000-28999 and differ per profile. | app.py:96, 187 | `test_provision_response_and_ports` |
 | PORT-2 | Every profile has its own port and its own gateway key. | app.py:403 | `test_every_profile_has_its_own_port_and_key` |
 | PORT-3 | Only 8910 listens beyond loopback inside the container. | app.py:405 | `test_gateways_listen_on_loopback_only` |

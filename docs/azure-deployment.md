@@ -81,9 +81,13 @@ A Custom Script Extension (secrets passed via `--protected-settings`, encrypted 
 
 ## `FRANK_PROVISION_SECRET`
 
-The shared bearer secret gating both `frank_control` endpoints. `frank-ingest` must hold the **same** value as its own `HERMES_CONTROL_SECRET` env var (a secret reference to `hermes-control-secret` on the `quincy` Container App) to call `/frank/provision` and `/frank/chat`.
+The shared bearer secret gating every `/frank/*` endpoint of `frank_control`. `frank-ingest` must hold the **same** value as its own `HERMES_CONTROL_SECRET` env var (a secret reference to `hermes-control-secret` on the `quincy` Container App) to call `/frank/provision` and `/frank/chat`.
 
 Not committed anywhere. Read it from the running container with `docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' | grep FRANK_PROVISION_SECRET` — never through a traced shell. Rotated 2026-09-15 (see above); the current value is 64 characters.
+
+## `FRANK_MAX_CAMPAIGNS`
+
+How many campaigns this container accepts; optional. Missing or invalid means 7, `0` turns the cap off. It is a container environment variable like the other `FRANK_*` values: set it with `-e` when the container is created, and every later deploy carries it over. `GET /frank/capacity` (same bearer secret) reports the cap, the used slots, the available memory and the running gateways.
 
 ## Rotating keys
 
