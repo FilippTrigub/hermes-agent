@@ -1,6 +1,7 @@
 """SEC-5 while frank-control runs: the re-check loop stops an assistant whose tool lists fail, and
 starts it again once they pass. One shared container, a loop interval of a few seconds."""
 import json
+import subprocess
 
 import pytest
 from harness import Stack, docker, http, image_from_env, wait_for
@@ -30,20 +31,43 @@ def fix_lists(s) -> None:
     edit(s, "c['mcp_servers'].pop('other', None)")
 
 
+def service_log(s) -> str:
+    """frank-control logs to stderr; harness.docker returns stdout only."""
+    return subprocess.run(["docker", "logs", s.name], capture_output=True, text=True, timeout=60).stderr
+
+
 def health(s) -> dict:
     status, text = http("GET", s.url + "/health", timeout=5)
     assert status == 200
     return json.loads(text)
 
 
-def stopped_within_a_round(s) -> None:
-    wait_for(lambda: gateway_pid(s) is None, ROUND_S, f"{NAME}'s gateway to be stopped")
+def parked(s) -> bool:
+    return s.sh(f"test -e {PROFILE}/gateway.parked && echo yes || echo no") == "yes"
+
+
+def stopped_within_a_round(s, *, parks: bool = True) -> None:
+    """Down and, unless the folder is read-only, parked. A pid of None alone is not enough: a killed
+    gateway has none until s6 restarts it."""
+    def done():
+        return gateway_pid(s) is None and (parked(s) or not parks) and health(s)["blocked"] == 1
+    wait_for(done, ROUND_S, f"{NAME}'s gateway to be stopped by the loop")
 
 
 def recovers(s) -> None:
     fix_lists(s)
     assert s.chat_when_ready("camp-a", "volunteer", "SAY:back", timeout=ROUND_S + 120).text == "back"
     wait_for(lambda: health(s)["blocked"] == 0, ROUND_S, "blocked to fall back to 0")
+
+
+@pytest.fixture(autouse=True)
+def restored(looping):
+    """Each test starts from a serving volunteer, whatever the previous one left behind."""
+    yield
+    looping.sh(f"chmod u+w {PROFILE}; /command/s6-svc -u /run/service/frank-control")
+    fix_lists(looping)
+    looping.wait_healthy(60)
+    looping.chat_when_ready("camp-a", "volunteer", "SAY:ready", timeout=ROUND_S + 120)
 
 
 @pytest.fixture(scope="module")
@@ -94,8 +118,13 @@ def test_the_start_round_stops_a_broken_assistant_after_frank_control_is_killed(
     assert gateway_pid(looping) is not None  # still serving on the broken lists: nothing checked them
     looping.sh("/command/s6-svc -u /run/service/frank-control")
     looping.wait_healthy(60)
-    assert gateway_pid(looping) is None
+    log = service_log(looping)
+    restarted = log[log.rindex("Waiting for application startup."):]
+    # The stop was sent before frank-control served anything; the gateway then shuts down (SIGTERM).
+    assert restarted.index("tool lists not valid, its gateway was stopped") < restarted.index(
+        "Application startup complete."), restarted[-3000:]
     assert health(looping)["blocked"] == 1
+    wait_for(lambda: gateway_pid(looping) is None, 30, "the gateway to finish shutting down")
     recovers(looping)
 
 
@@ -104,13 +133,12 @@ def test_broken_lists_in_a_read_only_folder_are_still_stopped(looping):
     break_lists(looping)
     looping.sh(f"chmod a-w {PROFILE}")
     try:
-        stopped_within_a_round(looping)
-        assert looping.sh(f"test -e {PROFILE}/gateway.parked && echo yes || echo no") == "no"
-        assert health(looping)["blocked"] == 1
+        stopped_within_a_round(looping, parks=False)
+        assert not parked(looping)
     finally:
         looping.sh(f"chmod u+w {PROFILE}")
     recovers(looping)
-    assert "tool lists not valid" in docker("logs", looping.name)
+    assert "tool lists not valid" in service_log(looping)
 
 
 @pytest.mark.contract("SEC-5")
