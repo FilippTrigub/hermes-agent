@@ -21,9 +21,9 @@ own small FastAPI app, run as its own s6-supervised process
 ``hermes_cli.profiles`` / ``hermes_cli.config`` functions directly — the same
 functions the dashboard's own ``POST /api/profiles`` handler uses.
 
-Two endpoints, one shared bearer secret
-----------------------------------------
-Both routes are gated by a single ``FRANK_PROVISION_SECRET`` (entropy-gated,
+One shared bearer secret
+------------------------
+These routes are gated by a single ``FRANK_PROVISION_SECRET`` (entropy-gated,
 ``hmac.compare_digest`` on the request path — mirrors
 ``plugins/dashboard_auth/drain/__init__.py``'s bar, reimplemented locally
 here since this process doesn't load the dashboard's plugin/auth framework):
@@ -31,6 +31,7 @@ here since this process doesn't load the dashboard's plugin/auth framework):
   POST /frank/provision  — create + start a campaign's admin+volunteer profiles
   POST /frank/chat       — reverse-proxy a chat-completions call to the
                             resolved campaign+role profile's own API server
+  GET  /frank/capacity   — available memory, campaign cap, used slots, running gateways
 
 frank-ingest only ever needs this one shared secret and this one base URL —
 Hermes is the single source of truth for per-profile ports/keys; nothing is
@@ -755,6 +756,26 @@ def _start_role_gateway(name: str, role: str, timer: _HeldTimer) -> None:
     except Exception as exc:  # health: allow BLE001 -- reported as start_failed; the other role carries on
         logger.error("profile %s: gateway start failed (%s)", name, type(exc).__name__)
         raise _RoleFailed("start_failed") from None
+
+
+# ---------------------------------------------------------------------------
+# GET /frank/capacity
+# ---------------------------------------------------------------------------
+
+@app.get("/frank/capacity")
+def host_capacity(request: Request) -> dict[str, Any]:
+    """``cap`` is null when the cap is off. ``gateways_running`` counts campaign gateways.
+
+    Not ``async``: it asks s6 about each gateway through a child process, so FastAPI runs it in a
+    worker thread and chats keep streaming."""
+    _check_auth(request)
+    root = _profiles_root()
+    return {
+        "mem_available_bytes": capacity.mem_available_bytes(),
+        "cap": capacity.read_cap(),
+        "used": capacity.count_campaigns(root),
+        "gateways_running": sum(_gateway_up(d.name) for d in profile_policy.frank_profile_dirs(root)),
+    }
 
 
 # ---------------------------------------------------------------------------

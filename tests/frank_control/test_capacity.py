@@ -84,7 +84,7 @@ def test_a_campaign_with_one_role_present_gets_the_other_at_the_cap(frank, monke
 
 
 def test_an_existing_campaign_and_any_refresh_pass_at_the_cap(frank, monkeypatch):
-    client, home, _ = frank
+    client, _, _ = frank
     assert _provision(client, "camp-a").status_code == 200
     monkeypatch.setenv("FRANK_MAX_CAMPAIGNS", "1")
     assert _provision(client, "camp-a").status_code == 200
@@ -120,3 +120,51 @@ def test_only_admin_profiles_of_campaigns_use_slots(tmp_path):
         _add_profile(tmp_path, name)
     (root / "frank-c-admin").write_text("a file, not a profile")
     assert capacity.count_campaigns(root) == 1
+
+
+def test_capacity_reports_exactly_its_four_fields(frank, monkeypatch):
+    client, _, up = frank
+    from frank_control import capacity
+    monkeypatch.setattr(capacity, "mem_available_bytes", lambda: 3_584_000_000)
+    assert _provision(client, "camp-a").status_code == 200
+    assert _provision(client, "camp-b").status_code == 200
+    up.discard("frank-camp-b-volunteer")
+
+    response = client.get("/frank/capacity", headers=AUTH)
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "mem_available_bytes": 3_584_000_000, "cap": 7, "used": 2, "gateways_running": 3}
+
+
+def test_capacity_reports_no_cap_as_null(frank, monkeypatch):
+    client, _, _ = frank
+    from frank_control import capacity
+    monkeypatch.setattr(capacity, "mem_available_bytes", lambda: 1)
+    monkeypatch.setenv("FRANK_MAX_CAMPAIGNS", "0")
+    body = client.get("/frank/capacity", headers=AUTH).json()
+    assert body["cap"] is None and body["used"] == 0
+
+
+@pytest.mark.parametrize("headers", [{}, {"Authorization": "Bearer wrong"}, {"Authorization": f"Basic {SECRET}"}],
+                         ids=["none", "wrong", "not-bearer"])
+def test_capacity_needs_the_secret(frank, headers):
+    client, _, _ = frank
+    response = client.get("/frank/capacity", headers=headers)
+    assert (response.status_code, response.json()) == (401, {"detail": "unauthenticated"})
+
+
+def test_capacity_is_503_while_the_server_secret_is_unusable(frank, monkeypatch):
+    client, _, _ = frank
+    monkeypatch.setenv("FRANK_PROVISION_SECRET", "short")
+    assert client.get("/frank/capacity", headers={"Authorization": "Bearer short"}).status_code == 503
+
+
+def test_available_memory_is_the_kernels_estimate_in_bytes(tmp_path):
+    from frank_control import capacity
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text("MemTotal:        8000000 kB\nMemFree:          100000 kB\nMemAvailable:    3500000 kB\n")
+    assert capacity.mem_available_bytes(meminfo) == 3500000 * 1024
+    meminfo.write_text("MemTotal:        8000000 kB\n")
+    with pytest.raises(ValueError, match="MemAvailable"):
+        capacity.mem_available_bytes(meminfo)

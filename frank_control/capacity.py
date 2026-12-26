@@ -1,4 +1,4 @@
-"""How many campaigns this host accepts and how many it holds.
+"""How many campaigns this host accepts, how many it holds, and its available memory.
 
 ``FRANK_MAX_CAMPAIGNS`` is the cap. A missing or invalid value means ``DEFAULT_MAX_CAMPAIGNS``; only
 an explicit ``0`` turns the cap off. A campaign uses one slot: its admin profile folder.
@@ -31,3 +31,12 @@ def read_cap() -> Optional[int]:
 def count_campaigns(profiles_root: Path) -> int:
     """Used slots: campaigns with an admin profile. One directory listing, no file is read."""
     return sum(d.name.endswith("-admin") for d in profile_policy.frank_profile_dirs(profiles_root))
+
+
+def mem_available_bytes(meminfo: Path = Path("/proc/meminfo")) -> int:
+    """The kernel's ``MemAvailable``. Inside a container this is the host's figure."""
+    for line in meminfo.read_text(encoding="ascii").splitlines():
+        key, _, value = line.partition(":")
+        if key == "MemAvailable":
+            return int(value.split()[0]) * 1024  # the kernel's "kB" is KiB
+    raise ValueError(f"no MemAvailable in {meminfo}")
