@@ -87,6 +87,28 @@ jobs:
               | grep -E '^(HERMES_|FRANK_)' \
               | grep -vxFf <(docker image inspect "$RUNNING" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep .)
           )
+
+          # An operator changes these settings with a file on the host, applied by the next deploy and
+          # then deleted: NAME=value adds or replaces a setting, a bare NAME removes it. See
+          # docs/azure-deployment.md. Tracing OFF: the values can be secrets, and this log is public.
+          ENV_CHANGES=/opt/hermes-env-changes
+          set +x
+          if [ -f "$ENV_CHANGES" ]; then
+            if grep -qvE '^(HERMES|FRANK)_[A-Z0-9_]+(=.*)?$' "$ENV_CHANGES"; then
+              echo "FRANK_DEPLOY_FAILED: malformed line in $ENV_CHANGES, nothing was changed"
+              exit 1
+            fi
+            while IFS= read -r change || [ -n "$change" ]; do
+              name="${change%%=*}"
+              KEPT=()
+              for v in "${ENV_VARS[@]}"; do
+                [ "${v%%=*}" = "$name" ] || KEPT+=("$v")
+              done
+              ENV_VARS=("${KEPT[@]}")
+              [ "$change" = "$name" ] || ENV_VARS+=("$change")
+            done < "$ENV_CHANGES"
+            echo "applied the setting changes in $ENV_CHANGES"
+          fi
           ENV_FLAGS=()
           for v in "${ENV_VARS[@]}"; do
             ENV_FLAGS+=(-e "$v")
@@ -96,8 +118,8 @@ jobs:
           # Off unless FRANK_SHARED_GATEWAY says otherwise; the setting is carried over like the
           # others. The idle command only keeps the container up: s6 runs frank-control and the
           # assistants' gateways either way.
-          SHARED_GATEWAY="$(docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' \
-            | sed -n 's/^FRANK_SHARED_GATEWAY=//p')"
+          SHARED_GATEWAY="$(printf '%s\n' "${ENV_VARS[@]}" | sed -n 's/^FRANK_SHARED_GATEWAY=//p')"
+          set -x
           case "$SHARED_GATEWAY" in
             1|true|TRUE|True|yes|YES|Yes) COMMAND=(gateway run) ;;
             *) COMMAND=(sleep infinity) ;;
@@ -153,6 +175,7 @@ jobs:
             "${ENV_FLAGS[@]}" \
             "$IMAGE" "${COMMAND[@]}"
           set -x
+          rm -f "$ENV_CHANGES"  # the new container holds the changes now
 
           HEALTHY=
           for _ in $(seq 60); do

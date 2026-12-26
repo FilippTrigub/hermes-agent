@@ -25,7 +25,7 @@ Moving to a VM sidesteps this entirely: `HERMES_HOME` is a directory on the VM's
 
 Two things surprise people, and both have cost real debugging time:
 
-1. **The container's env vars exist only inside the running container.** There is no `.env` file on the VM and no GitHub secret holding `FRANK_MODEL_API_KEY` or `FRANK_PROVISION_SECRET`. `deploy-frank.yml` carries them forward by reading them back out of the running container with `docker inspect` (see "Deploying new images"). Changing one therefore means a manual `docker stop` / `rm` / `run` that preserves every other var — not an edit anywhere.
+1. **The container's env vars exist only inside the running container.** There is no `.env` file on the VM and no GitHub secret holding `FRANK_MODEL_API_KEY` or `FRANK_PROVISION_SECRET`. `deploy-frank.yml` carries them forward by reading them back out of the running container with `docker inspect` (see "Deploying new images"). To add, change or remove one, leave a change file on the VM for the next deploy: see "Changing a setting" below.
 2. **The model name is pinned per profile at provision time.** `frank_control/app.py` writes `model.default` into each profile's `/opt/hermes-data/profiles/frank-<campaign-uuid>-{admin,volunteer}/config.yaml` when the profile is created, and `provision` short-circuits on `profile_exists`, so it is **never rewritten**. Changing `FRANK_MODEL_NAME` on the container therefore affects only *newly provisioned* profiles; existing campaigns keep the model they were created with until those files are edited. Edit the profile files first, then recreate the container — the per-profile gateways run inside it, so that ordering costs one restart instead of two. (`/opt/hermes-data/config.yaml`, the root one, is Hermes's own base default and is **not** a frank profile — leave it alone.)
 
 ## Network exposure
@@ -71,6 +71,43 @@ Two hazards are load-bearing in that script, both learned the hard way:
 - **Shell tracing must stay off around `docker run`.** The script runs under `set -euxo pipefail`, and `set -x` echoes the fully expanded command line — including `FRANK_PROVISION_SECRET` and `FRANK_MODEL_API_KEY` — to stderr, which `az vm run-command invoke` returns in its JSON and GitHub prints into the workflow log. **This repository is a public fork, so every run before 2026-09-15 published both values.** Both were rotated on 2026-09-15 and the `docker run` is now wrapped in `set +x` / `set -x`. Do not widen that window, and do not add tracing to any command that touches the env array.
 - **The container args must name a command that keeps running:** `sleep infinity`, or `gateway run` on a host with the shared gateway (see `FRANK_SHARED_GATEWAY` below). The deploy picks one; a manual `docker run` must end with it. Without args the container starts and exits in about twelve seconds, forever, under the restart policy (observed live 2026-07-21).
 
+### Changing a setting
+
+A deploy carries every `HERMES_*`/`FRANK_*` value of the running container over. To add, change or remove one, write `/opt/hermes-env-changes` on the VM (root, mode 600). The next deploy applies it once and deletes it after the new container has started:
+
+- `NAME=value` adds the setting or replaces its value. The value is everything after the first `=`, taken literally: no quotes, no expansion.
+- `NAME` alone removes the setting.
+- One change per line, no blank lines or comments. A malformed line stops the deploy before anything is touched, and keeps the file.
+
+1. Build the script locally in a private directory in RAM, so that no value is on a command line or in the shell history:
+
+   ```bash
+   umask 077; d=$(mktemp -d -p /dev/shm)
+   {
+     echo '#!/bin/bash'
+     echo 'set -eu; umask 077; rm -f -- "$0"'
+     echo "cat > /opt/hermes-env-changes <<'CHANGES'"
+     echo 'FRANK_MAX_CAMPAIGNS=8'                                # add or replace
+     printf 'FRANK_PROVISION_SECRET=%s\n' "$(cat "$d/new")"       # a secret: from a file, printf is a builtin
+     echo 'FRANK_SHARED_GATEWAY'                                 # remove
+     echo CHANGES
+     echo "grep -c . /opt/hermes-env-changes"
+   } > "$d/script.sh"
+   ```
+
+   Keep only the lines you need.
+2. Send it. It prints the number of changes, never a value:
+
+   ```bash
+   az vm run-command invoke -g quincy -n quincy-hermes-vm --command-id RunShellScript \
+     --scripts @"$d/script.sh" --query 'value[0].message' -o tsv
+   rm -r "$d"
+   ```
+3. Deploy: push to `frank-quincy-integration`, or start `deploy-frank.yml` by hand to redeploy the same commit. Its log says `applied the setting changes`.
+4. Check the names (not the values) on the VM: `docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -o '^FRANK_[A-Z_]*'`.
+
+To undo before the deploy, delete the file. Afterwards, send a second change file with the old values and deploy again. Every deploy restarts the assistants, which come back one after another.
+
 ## Initial VM bootstrap (one-off, already done)
 
 A Custom Script Extension (secrets passed via `--protected-settings`, encrypted at rest, never in plain custom-data) installed Docker, created `/opt/hermes-data` (root-owned, `0700`), logged into the ACR, and ran the initial `docker run` with the full env var set above.
@@ -83,11 +120,15 @@ A Custom Script Extension (secrets passed via `--protected-settings`, encrypted 
 
 The shared bearer secret gating every `/frank/*` endpoint of `frank_control`. `frank-ingest` must hold the **same** value as its own `HERMES_CONTROL_SECRET` env var (a secret reference to `hermes-control-secret` on the `quincy` Container App) to call `/frank/provision` and `/frank/chat`.
 
-Not committed anywhere. Read it from the running container with `docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' | grep FRANK_PROVISION_SECRET` — never through a traced shell. Rotated 2026-09-15 (see above); the current value is 64 characters.
+Not committed anywhere. Read it from the running container with `docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' | grep '^FRANK_PROVISION_SECRET='` — never through a traced shell. Rotated 2026-09-15 (see above); the current value is 64 characters.
+
+## `FRANK_PROVISION_SECRET_PREVIOUS`
+
+A second bearer that every `/frank/*` endpoint accepts beside `FRANK_PROVISION_SECRET`; optional. It exists for the time in which the caller changes from the old value to the new one, and is removed afterwards. The same rule applies to it: at least 43 characters. An unset, empty or shorter value grants nothing and does not affect the first secret; it also does not stand in for a missing first one, which still gives 503. frank-control logs one line at start when the setting is present: `is set: its value is also accepted`, or `is ignored` when it is too short.
 
 ## `FRANK_MAX_CAMPAIGNS`
 
-How many campaigns this container accepts; optional. Missing or invalid means 7, `0` turns the cap off. It is a container environment variable like the other `FRANK_*` values: set it with `-e` when the container is created, and every later deploy carries it over. `GET /frank/capacity` (same bearer secret) reports the cap, the used slots, the available memory and the running gateways.
+How many campaigns this container accepts; optional. Missing or invalid means 7, `0` turns the cap off. It is a container environment variable like the other `FRANK_*` values: set it with `-e` when the container is created or later as in "Changing a setting", and every later deploy carries it over. `GET /frank/capacity` (same bearer secret) reports the cap, the used slots, the available memory and the running gateways.
 
 ## `FRANK_SHARED_GATEWAY`
 
@@ -96,13 +137,18 @@ Whether this host also runs Hermes's shared host gateway; optional. It serves no
 - **off**: `sleep infinity`. The command only keeps the container up; s6 is process 1 and runs frank-control and the campaign gateways. At container start `hermes_cli/container_boot.py` leaves the shared gateway's slot down, even when the data directory records it as running from an earlier start.
 - **on**: `gateway run`, which starts the shared gateway beside them.
 
-The command decides, not the variable: when creating a container by hand, give both. To switch a host, recreate its container with the variable and the matching command; later deploys keep both. Nothing on disk has to change in either direction.
+The command decides, not the variable: when creating a container by hand, give both. To switch a host, change the setting as in "Changing a setting"; the deploy picks the matching command and later deploys keep both. Nothing on disk has to change in either direction.
 
 Only the shared gateway served the **root** profile's (`/opt/hermes-data` itself) messaging platforms, its API server on port 8642 and its web app, so those stop with it; Frank uses none of them. Root cron jobs and kanban dispatch do not stop: a campaign gateway picks them up. There are none on a Frank host. Its own log, `logs/gateways/default/`, gets no new lines.
 
 ## Rotating keys
 
-- **`FRANK_PROVISION_SECRET`**: change both sides together. Recreate the container with the new value first (it is the step that can fail outright and is trivially reversible), then set the `hermes-control-secret` secret on the `quincy` Container App and roll a revision. There is a brief mismatch window between the two — about two minutes in practice — during which assistant chat returns 401.
+- **`FRANK_PROVISION_SECRET`**: three steps, during which the host always accepts the value the caller sends.
+  1. Change file with `FRANK_PROVISION_SECRET=<new>` and `FRANK_PROVISION_SECRET_PREVIOUS=<old>`, then deploy. The host accepts both.
+  2. Give the caller the new value and check that it uses it.
+  3. Change file with the bare line `FRANK_PROVISION_SECRET_PREVIOUS`, then deploy. The old value is refused from here on.
+
+  Each deploy restarts the assistants, so do both steps together with deploys that are due anyway, unless the old value has to go at once.
 - **`FRANK_MODEL_API_KEY`**: this is a key on `quincy-resource`, and **the same key also backs `quincy`'s `AZURE_OPENAI_API_KEY` and its `AZURE_SPEECH_KEY`** — one Container App secret, `azure-openai-key`, referenced by both. Regenerating it therefore breaks the assistant, CSV parsing, report summaries **and** voice output together. Rotate via the unused second key: regenerate `Key2`, point the Container App secret and this container at it, verify, and only then regenerate `Key1`.
 
 ## What's deliberately NOT automated

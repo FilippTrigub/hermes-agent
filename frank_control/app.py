@@ -23,7 +23,7 @@ functions the dashboard's own ``POST /api/profiles`` handler uses.
 
 One shared bearer secret
 ------------------------
-These routes are gated by a single ``FRANK_PROVISION_SECRET`` (entropy-gated,
+These routes are gated by ``FRANK_PROVISION_SECRET`` (entropy-gated,
 ``hmac.compare_digest`` on the request path — mirrors
 ``plugins/dashboard_auth/drain/__init__.py``'s bar, reimplemented locally
 here since this process doesn't load the dashboard's plugin/auth framework):
@@ -32,6 +32,8 @@ here since this process doesn't load the dashboard's plugin/auth framework):
   POST /frank/chat       — reverse-proxy a chat-completions call to the
                             resolved campaign+role profile's own API server
   GET  /frank/capacity   — available memory, campaign cap, used slots, running gateways
+
+While that secret is being replaced, ``FRANK_PROVISION_SECRET_PREVIOUS`` is accepted as well.
 
 frank-ingest only ever needs this one shared secret and this one base URL —
 Hermes is the single source of truth for per-profile ports/keys; nothing is
@@ -84,6 +86,7 @@ _configure_logging()
 
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
+    _log_previous_secret()
     # The first round finishes before uvicorn accepts a request, so a gateway left on failing lists by
     # a frank-control restart is stopped before any provision or chat is served.
     await _recheck_once()
@@ -118,11 +121,32 @@ def _secret() -> str:
     return value
 
 
+def _previous_secret() -> Optional[str]:
+    """The optional second bearer accepted while the first one is being replaced.
+
+    None when it is unset or too short: it then grants nothing, and never affects the first.
+    """
+    value = os.environ.get("FRANK_PROVISION_SECRET_PREVIOUS", "").strip()
+    return value if len(value) >= _MIN_SECRET_CHARS else None
+
+
+def _log_previous_secret() -> None:
+    if _previous_secret():
+        logger.info("FRANK_PROVISION_SECRET_PREVIOUS is set: its value is also accepted")
+    elif os.environ.get("FRANK_PROVISION_SECRET_PREVIOUS", "").strip():
+        logger.warning("FRANK_PROVISION_SECRET_PREVIOUS is ignored: it needs >= %d chars", _MIN_SECRET_CHARS)
+
+
 def _check_auth(request: Request) -> None:
     auth = request.headers.get("authorization", "")
     scheme, _, token = auth.partition(" ")
     token = token.strip() if scheme.lower() == "bearer" else ""
-    if not token or not hmac.compare_digest(token.encode("utf-8"), _secret().encode("utf-8")):
+    if not token:
+        raise HTTPException(status_code=401, detail="unauthenticated")
+    accepted = [value for value in (_secret(), _previous_secret()) if value]
+    # A list, not a generator: every value is compared, so timing does not tell which one matched.
+    matches = [hmac.compare_digest(token.encode("utf-8"), value.encode("utf-8")) for value in accepted]
+    if not any(matches):
         raise HTTPException(status_code=401, detail="unauthenticated")
 
 
