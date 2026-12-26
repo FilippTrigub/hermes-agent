@@ -109,7 +109,7 @@ def check_profile(
     try:
         if stop_if():
             with held():
-                stopped = stop(name)
+                stopped = bool(stop(name))
     except Exception:  # the block below must still be attempted
         stopped = False
     block_error = ""

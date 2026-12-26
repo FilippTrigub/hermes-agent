@@ -87,26 +87,29 @@ def test_a_gateway_that_will_not_stop_is_reported_and_stays_parked(frank, monkey
     assert _parked(home, "frank-camp-a-volunteer")
 
 
-def test_stop_gateway_reports_a_failed_stop(monkeypatch):
-    import subprocess
+def test_the_stop_takes_the_s6_slot_down(monkeypatch):
+    """Through s6 (``s6-svc -d``): SIGTERM ends live turns, s6 does not restart it, no disk is needed."""
     from frank_control import app as app_mod
-    monkeypatch.setattr(app_mod.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1))
-    assert app_mod._stop_gateway("frank-x-admin") is False
-
-    def hang(*a, **k):
-        raise subprocess.TimeoutExpired("hermes", 60)
-    monkeypatch.setattr(app_mod.subprocess, "run", hang)
-    assert app_mod._stop_gateway("frank-x-admin") is False
-
-
-def test_the_stop_interrupts_live_turns(monkeypatch):
-    """Without --yes, `gateway stop` refuses while a chat is in flight and no tty is attached."""
-    import subprocess
-    from frank_control import app as app_mod
+    from hermes_cli import service_manager
     seen = []
-    monkeypatch.setattr(app_mod.subprocess, "run", lambda cmd, **k: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0))
+    monkeypatch.setattr(service_manager.S6ServiceManager, "stop", lambda self, name: seen.append(name))
     assert app_mod._stop_gateway("frank-x-admin") is True
-    assert seen[0][-3:] == ["gateway", "stop", "--yes"]
+    assert seen == ["gateway-frank-x-admin"]
+
+
+@pytest.mark.parametrize("error", [
+    lambda: __import__("hermes_cli.service_manager", fromlist=["x"]).GatewayNotRegisteredError("frank-x-admin"),
+    lambda: OSError("no s6-svc"),
+    lambda: __import__("subprocess").TimeoutExpired("s6-svc", 5),
+], ids=["not-registered", "os-error", "timeout"])
+def test_stop_gateway_reports_a_failed_stop(monkeypatch, error):
+    from frank_control import app as app_mod
+    from hermes_cli import service_manager
+
+    def fail(self, name):
+        raise error()
+    monkeypatch.setattr(service_manager.S6ServiceManager, "stop", fail)
+    assert app_mod._stop_gateway("frank-x-admin") is False
 
 
 def test_the_stop_runs_even_when_parking_fails_and_both_are_reported(frank, monkeypatch):
