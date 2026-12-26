@@ -111,7 +111,7 @@ class Stack:
                 "FRANK_PROVISION_SECRET": SECRET, **self.env}
 
     def start(self, image: str | None = None, wait: bool = True) -> None:
-        """Same `docker run` as deploy-frank.yml, on a private network and random host port."""
+        """Same `docker run` as in production, on a private network and random host port."""
         flags = [a for k, v in self.environment().items() for a in ("-e", f"{k}={v}")]
         docker("run", "-d", "--name", self.name, "--network", self.tag, "--restart", "unless-stopped",
                "-p", "127.0.0.1::8910", "-v", f"{self.volume}:/opt/data", *self.run_args, *flags,

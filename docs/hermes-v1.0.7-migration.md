@@ -99,6 +99,9 @@ The user id now reaches frank-ingest with every campaign tool call (SESS-4), as 
 
 ## Runbook
 
+This is the runbook of that cutover, kept as a record. Since then this repository only builds the image; it is
+rolled out elsewhere, and a push restarts nothing. The deploy contracts named here (DEP) moved away with the deploy.
+
 `<old>` is the running image tag, `<new>` the commit to deploy. Commands on the VM run as root through
 `az vm run-command invoke`. Never trace a shell that handles the container's environment.
 

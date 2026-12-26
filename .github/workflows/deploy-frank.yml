@@ -1,24 +1,9 @@
-name: Build and deploy frank-hermes to its VM
+name: Build the frank-hermes image
 
-# Deploys the frank-ingest campaign integration (frank_control/ + the s6
-# frank-control service) to a dedicated Azure VM (frank-hermes-vm) in
-# frank-ingest's existing resource group (frank-ingest-rg) — not the
-# frank-ingest-env Container Apps environment. Moved off Container Apps +
-# Azure Files (2026-07-10, see docs/azure-files-smb-blocker.md) because
-# Azure Files SMB does not give SQLite (every Hermes profile's state.db/
-# response_store.db/kanban.db) reliable locking guarantees; the VM's local
-# OS disk does. See docs/azure-deployment.md for the full VM topology.
+# Builds this commit's image and pushes it with the full commit id as its tag. It contacts no machine: rolling an
+# image out is done elsewhere. What the image needs to run: docs/azure-deployment.md.
 #
-# Mirrors frank-ingest's own .github/workflows/deploy.yml shape for the
-# build step (az acr build, no IaC tool). The deploy step runs a remote
-# script on the VM via `az vm run-command invoke` (no SSH key needed in
-# CI): it reads the currently-running container's own HERMES_*/FRANK_* env
-# vars and recreates it with the new image, so no secret values are ever
-# passed IN through GitHub Actions secrets. They can still come back OUT:
-# run-command returns the script's stderr, so the docker run that carries them
-# is executed with tracing disabled. See the note at that line. The VM itself (network, Docker install,
-# initial container run, env vars) is provisioned once via documented
-# one-off `az` commands — see docs/azure-deployment.md — not by this workflow.
+# Other automation looks for this file by its name and for the branch below.
 
 on:
   push:
@@ -26,17 +11,14 @@ on:
   workflow_dispatch:
 
 permissions:
-  id-token: write   # required for OIDC
+  id-token: write # required for OIDC
   contents: read
 
 env:
-  REGISTRY: quincyacreg.azurecr.io
   IMAGE: quincyacreg.azurecr.io/quincy-hermes
-  RESOURCE_GROUP: quincy
-  VM_NAME: quincy-hermes-vm
 
 jobs:
-  build-and-deploy:
+  build:
     runs-on: ubuntu-latest
 
     steps:
@@ -53,191 +35,14 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Build and push image
-        # NOT `az acr build`: ACR Tasks' classic builder doesn't support the
-        # Dockerfile's `--chmod` COPY flag, which needs BuildKit (confirmed
-        # live 2026-07-11 — az acr build fails at the uv COPY step with
-        # "the --chmod option requires BuildKit"). az acr login reuses the
-        # already-authenticated OIDC session from the step above.
+        # NOT `az acr build`: ACR Tasks' classic builder does not support the Dockerfile's `--chmod` COPY flag, which
+        # needs BuildKit. az acr login reuses the session of the step above.
+        #
+        # A tag is written once: machines that have it and machines that fetch it later must run the same image.
         run: |
           az acr login --name quincyacreg
-          docker buildx build --push -t ${{ env.IMAGE }}:${{ github.sha }} .
-
-      - name: Deploy new image to the VM
-        run: |
-          cat > redeploy.sh <<'SCRIPT'
-          #!/bin/bash
-          set -euxo pipefail
-          IMAGE="$1"
-
-          # Reuse the running container's own HERMES_*/FRANK_* env vars —
-          # no secret values are passed through CI. Requires quincy-hermes
-          # to already be running (true after the one-off initial `docker
-          # run` documented in docs/azure-deployment.md). Each var becomes
-          # its own `-e` + value array entry (not one combined string —
-          # combining them silently drops every env var, since Docker's
-          # arg parser doesn't split "-e VAR=VAL" back into two tokens;
-          # confirmed live 2026-07-11, which briefly took frank-control
-          # down after a test redeploy).
-          # Config.Env also lists what the running image itself bakes in (HERMES_PYTHON,
-          # HERMES_TUI_DIR, ...). Those are dropped: carried over, an old image's paths would
-          # override the new image's.
-          RUNNING="$(docker inspect quincy-hermes --format '{{.Config.Image}}')"
-          mapfile -t ENV_VARS < <(
-            docker inspect quincy-hermes --format '{{range .Config.Env}}{{println .}}{{end}}' \
-              | grep -E '^(HERMES_|FRANK_)' \
-              | grep -vxFf <(docker image inspect "$RUNNING" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep .)
-          )
-
-          # An operator changes these settings with a file on the host, applied by the next deploy and
-          # then deleted: NAME=value adds or replaces a setting, a bare NAME removes it. See
-          # docs/azure-deployment.md. Tracing OFF: the values can be secrets, and this log is public.
-          ENV_CHANGES=/opt/hermes-env-changes
-          set +x
-          if [ -f "$ENV_CHANGES" ]; then
-            if grep -qvE '^(HERMES|FRANK)_[A-Z0-9_]+(=.*)?$' "$ENV_CHANGES"; then
-              echo "FRANK_DEPLOY_FAILED: malformed line in $ENV_CHANGES, nothing was changed"
-              exit 1
-            fi
-            while IFS= read -r change || [ -n "$change" ]; do
-              name="${change%%=*}"
-              KEPT=()
-              for v in "${ENV_VARS[@]}"; do
-                [ "${v%%=*}" = "$name" ] || KEPT+=("$v")
-              done
-              ENV_VARS=("${KEPT[@]}")
-              [ "$change" = "$name" ] || ENV_VARS+=("$change")
-            done < "$ENV_CHANGES"
-            echo "applied the setting changes in $ENV_CHANGES"
-          fi
-          ENV_FLAGS=()
-          for v in "${ENV_VARS[@]}"; do
-            ENV_FLAGS+=(-e "$v")
-          done
-
-          # Whether this host also runs the shared host gateway, which serves no campaign assistant.
-          # Off unless FRANK_SHARED_GATEWAY says otherwise; the setting is carried over like the
-          # others. The idle command only keeps the container up: s6 runs frank-control and the
-          # assistants' gateways either way.
-          SHARED_GATEWAY="$(printf '%s\n' "${ENV_VARS[@]}" | sed -n 's/^FRANK_SHARED_GATEWAY=//p')"
-          set -x
-          case "$SHARED_GATEWAY" in
-            1|true|TRUE|True|yes|YES|Yes) COMMAND=(gateway run) ;;
-            *) COMMAND=(sleep infinity) ;;
-          esac
-
-          # Every deploy leaves its 3.8 GB image behind. On 2026-10-03 six of them filled the 29 GB
-          # disk, the pull failed, run-command could not even save its status, and Azure refused
-          # every later run-command as "in progress" until walinuxagent was restarted. So before
-          # pulling, drop every quincy-hermes image except the running one: after this deploy the
-          # VM holds the new image and the one before it, which stays for a rollback.
-          docker images "${IMAGE%:*}" --format '{{.Repository}}:{{.Tag}}' \
-            | grep -vxF "$RUNNING" \
-            | xargs -r docker rmi || true
-
-          docker pull "$IMAGE"
-
-          # A job cancelled mid-backup leaves its half-written archive behind. Removed while the old
-          # container still runs, so a failure here cannot leave it stopped.
-          BACKUP_DIR=/opt/hermes-backups
-          mkdir -p -m 700 "$BACKUP_DIR"
-          find "$BACKUP_DIR" -maxdepth 1 -name '*.partial' -type f -delete
-          docker stop quincy-hermes
-
-          # A newer Hermes upgrades every profile's state.db in place and an older one cannot read
-          # it afterwards, so the previous image is only a rollback together with this archive.
-          # It holds API keys and conversations: root-only and on the VM. The newest three archives
-          # are kept (this one included) so the disk cannot fill; copy one off the VM to keep it longer.
-          chmod 700 "$BACKUP_DIR"
-          BACKUP="$BACKUP_DIR/$(date -u +%Y%m%dT%H%M%SZ)-${RUNNING##*:}.tgz"
-          if ! (umask 077; tar -C /opt/hermes-data -czf "$BACKUP.partial" .); then
-            rm -f "$BACKUP.partial"
-            docker start quincy-hermes
-            echo "FRANK_DEPLOY_FAILED: backup failed, previous container started again"
-            exit 1
-          fi
-          mv "$BACKUP.partial" "$BACKUP"
-          # Names start with the UTC time, so a reverse sort is newest first.
-          find "$BACKUP_DIR" -maxdepth 1 -name '*.tgz' -printf '%f\n' | sort -r | tail -n +4 \
-            | while read -r old; do rm -f "$BACKUP_DIR/$old"; done
-          du -sh "$BACKUP_DIR"
-
-          docker rm quincy-hermes
-
-          # Tracing OFF for this one command. ENV_FLAGS holds the container's real
-          # FRANK_PROVISION_SECRET and FRANK_MODEL_API_KEY, and `set -x` echoes the
-          # expanded command line to stderr -- which `az vm run-command invoke` returns
-          # in its JSON, which GitHub prints into this workflow's log. This repository
-          # is a public fork, so every run before 2026-09-15 published both values.
-          set +x
-          docker run -d --name quincy-hermes --restart unless-stopped \
-            -p 127.0.0.1:8910:8910 \
-            -v /opt/hermes-data:/opt/data \
-            "${ENV_FLAGS[@]}" \
-            "$IMAGE" "${COMMAND[@]}"
-          set -x
-          rm -f "$ENV_CHANGES"  # the new container holds the changes now
-
-          HEALTHY=
-          for _ in $(seq 60); do
-            if curl -fsS -m 3 http://127.0.0.1:8910/health; then
-              HEALTHY=1
-              break
-            fi
-            sleep 3
-          done
-          if [ -z "$HEALTHY" ]; then
-            echo "FRANK_DEPLOY_FAILED: no /health from $IMAGE; roll back with $RUNNING and $BACKUP"
-            exit 1
-          fi
-
-          # /health is frank-control alone. Wait until every assistant's own gateway answers an
-          # authenticated request with its own key: twelve took up to 336 s to come back at 2 CPUs.
-          # Runs inside the container, where the gateways listen; prints profile names only.
-          if docker exec -i quincy-hermes /opt/hermes/.venv/bin/python - 420 <<'PY'
-          import json, sys, time, urllib.request
-          from pathlib import Path
-
-          deadline = time.monotonic() + int(sys.argv[1])
-
-
-          def answers(profile):
-              try:
-                  env = dict(line.split("=", 1) for line in (profile / ".env").read_text().splitlines()
-                             if "=" in line and not line.startswith("#"))
-                  request = urllib.request.Request(
-                      f"http://127.0.0.1:{env['API_SERVER_PORT'].strip()}/v1/models",
-                      headers={"Authorization": "Bearer " + env["API_SERVER_KEY"].strip()})
-                  with urllib.request.urlopen(request, timeout=5) as response:
-                      return response.status == 200 and "data" in json.load(response)
-              except Exception:
-                  return False
-
-
-          pending = sorted(p for p in Path("/opt/data/profiles").glob("frank-*") if (p / ".env").is_file())
-          total = len(pending)
-          while pending and time.monotonic() < deadline:
-              pending = [p for p in pending if not answers(p)]
-              if pending:
-                  time.sleep(5)
-          print(f"assistants answering: {total - len(pending)} of {total}")
-          if pending:
-              print("not answering: " + " ".join(p.name for p in pending))
-              sys.exit(1)
-          PY
-          then
-            echo "FRANK_DEPLOY_OK $IMAGE backup=$BACKUP"
+          if docker buildx imagetools inspect "$IMAGE:$GITHUB_SHA" >/dev/null 2>&1; then
+            echo "$GITHUB_SHA is built already"
             exit 0
           fi
-          echo "FRANK_DEPLOY_FAILED: not every assistant answers on $IMAGE; roll back with $RUNNING and $BACKUP"
-          exit 1
-          SCRIPT
-
-          az vm run-command invoke \
-            --resource-group ${{ env.RESOURCE_GROUP }} \
-            --name ${{ env.VM_NAME }} \
-            --command-id RunShellScript \
-            --scripts @redeploy.sh \
-            --parameters "${{ env.IMAGE }}:${{ github.sha }}" | tee result.json
-
-          # run-command reports success even when the script it ran failed.
-          grep -q FRANK_DEPLOY_OK result.json
+          docker buildx build --push -t "$IMAGE:$GITHUB_SHA" .
