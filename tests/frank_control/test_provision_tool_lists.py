@@ -69,9 +69,11 @@ def test_a_refresh_that_leaves_invalid_lists_parks_and_stops_the_gateway(frank):
     cfg = yaml.safe_load(config.read_text())
     cfg["mcp_servers"]["other"] = {"url": "https://other.example.invalid/mcp"}
     config.write_text(yaml.safe_dump(cfg))
+    started.clear()
     response = _provision(client, refresh=True)
     assert response.status_code == 500
     assert _parked(home, "frank-camp-a-volunteer") and stopped == ["frank-camp-a-volunteer"]
+    assert started == ["frank-camp-a-admin"]  # the refused volunteer is not started
     assert json.loads((home / "profiles" / "frank-camp-a-volunteer" / "gateway_state.json").read_text())[
         "desired_state"] == "stopped"
 
@@ -207,9 +209,14 @@ def test_a_profile_parked_at_creation_is_servable_once_fixed(frank, monkeypatch)
         raise profile_policy.ToolListError("not yet")
     monkeypatch.setattr(profile_policy, "verify_tool_lists", refuse)
     assert _provision(client).status_code == 500
+    assert started == []
     profile = home / "profiles" / "frank-camp-a-admin"
     env = app_mod._read_env(profile)
     assert env.get("API_SERVER_PORT") and env.get("API_SERVER_KEY")
+    before_fix = client.post("/frank/chat", headers={"Authorization": f"Bearer {SECRET}"}, json={
+        "campaign_slug": "camp-a", "role": "admin", "session_key": "web:1",
+        "body": {"messages": [{"role": "user", "content": "hi"}]}})
+    assert before_fix.status_code == 409
     monkeypatch.setattr(profile_policy, "verify_tool_lists", real_verify)
     assert _refresh(client).status_code == 200
     assert not (profile / "gateway.parked").exists() and "frank-camp-a-admin" in started
