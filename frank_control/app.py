@@ -57,7 +57,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-from frank_control import profile_policy, reconcile
+from frank_control import capacity, profile_policy, reconcile
 from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_policy
 
 logger = logging.getLogger("frank_control")
@@ -565,16 +565,35 @@ class ProvisionRequest(BaseModel):
     refresh: bool = False
 
 
+def _check_capacity(slug: str, profiles_mod: Any) -> None:
+    """Refuse a campaign with no profile yet when the host holds its cap; one with either role passes.
+
+    Nothing may await between this and the profile creation, or two requests could take the same
+    slot. Moving provisioning to a thread needs this inside the same lock (see _allocate_port)."""
+    if any(profiles_mod.profile_exists(_profile_name(slug, role)) for role in _ROLES):
+        return
+    cap = capacity.read_cap()
+    used = capacity.count_campaigns(_profiles_root())
+    if cap is not None and used >= cap:
+        logger.warning("frank provision refused: campaign=%s reason=capacity cap=%d used=%d", slug, cap, used)
+        raise HTTPException(status_code=503, detail={"reason": "capacity", "cap": cap, "used": used})
+
+
 @app.post("/frank/provision")
 async def provision(body: ProvisionRequest, request: Request) -> Any:
     """Each role is provisioned on its own: a failure in one never skips the other. All passing, the
     answer is ``{"ok": true, "campaign_id", "profiles", "held_seconds"}``. Any role failing, it is a
     500 with ``{"ok": false, "campaign_id", "roles": [{"role", "ok", "code"?}]}``: fixed codes only,
-    never exception text or command output (those go to the service log)."""
+    never exception text or command output (those go to the service log).
+
+    A new campaign on a host at its cap is a 503 with ``{"detail": {"reason": "capacity", "cap",
+    "used"}}``, before anything is created."""
     _check_auth(request)
     from hermes_cli import profiles as profiles_mod
 
     slug = _validate_slug(body.campaign_slug)
+    if not body.refresh:
+        _check_capacity(slug, profiles_mod)
     timer = _HeldTimer()
     failure: Optional[BaseException] = None
     failures: dict[str, str] = {}
