@@ -61,6 +61,23 @@ from frank_control.profile_policy import FRANK_PLATFORM_TOOLSETS, apply_profile_
 
 logger = logging.getLogger("frank_control")
 
+
+def _configure_logging() -> None:
+    """Write this service's INFO lines to stderr (the container log).
+
+    uvicorn configures only its own loggers, and with no handler Python prints WARNING and above
+    only. Skipped when something already attached a handler, so lines are never doubled.
+    """
+    if logger.handlers or logging.getLogger().handlers:
+        return
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+
+_configure_logging()
+
 app = FastAPI(title="frank-control")
 
 # ---------------------------------------------------------------------------

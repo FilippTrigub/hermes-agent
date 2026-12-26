@@ -133,3 +133,22 @@ def test_a_provision_held_past_the_threshold_logs_a_warning(frank, monkeypatch, 
     assert response.status_code == 200 and response.json()["held_seconds"] == 21.0
     [line] = _provision_lines(caplog)
     assert line.levelno == logging.WARNING
+
+
+def test_the_provision_line_reaches_the_service_log(tmp_path):
+    """uvicorn configures only its own loggers; frank_control's INFO lines must still be written."""
+    import os
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[2]
+    code = (
+        "import logging, frank_control.app as a\n"
+        "a._log_provision(kind='create', campaign_slug='camp-a', profiles={'admin': 'frank-camp-a-admin'},"
+        " timer=a._HeldTimer(), exc=None)\n"
+    )
+    env = {**os.environ, "HERMES_HOME": str(tmp_path), "PYTHONPATH": str(repo)}
+    done = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env, capture_output=True, check=False,
+                          text=True, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert "frank provision: campaign=camp-a kind=create held=0.000s" in done.stderr
