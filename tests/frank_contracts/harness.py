@@ -20,6 +20,22 @@ MODEL_URL = f"http://{MODEL_HOST}:9000/openai?api-version=2025-04-01-preview"
 MCP_URL = "http://app.frank.test:9000/api/mcp"
 SYSTEM = "Append a spoken summary."  # stands in for frank-ingest's SPOKEN_SUMMARY_SYSTEM_PROMPT
 PY = "/opt/hermes/.venv/bin/python"
+# Runs as the service user: only it may read which sockets its own processes hold.
+LISTENERS = """
+import json, os, subprocess
+from pathlib import Path
+slots = [Path('/run/service/frank-control'), *Path('/run/hermes-service').glob('gateway-*')]
+owners = {}
+for slot in slots:
+    pid = subprocess.run(['/command/s6-svstat', '-o', 'pid', str(slot)], capture_output=True, text=True).stdout.strip()
+    try:
+        owners |= {os.readlink(fd): slot.name for fd in Path('/proc', pid, 'fd').iterdir()}
+    except OSError:
+        pass
+rows = [line.split() for table in ('tcp', 'tcp6') for line in Path('/proc/net', table).read_text().splitlines()[1:]]
+found = [(*row[1].split(':'), owners.get(f'socket:[{row[9]}]', '?')) for row in rows if row[3] == '0A']
+print(json.dumps([(address, int(port, 16), owner) for address, port, owner in found if address != '0B00007F']))
+"""
 
 
 def docker(*args: str, check: bool = True, timeout: int = 180, stdin: str | None = None) -> str:
@@ -71,6 +87,7 @@ class Stack:
     tag: str = field(default_factory=lambda: "frank-ct-" + uuid.uuid4().hex[:8])
     env: dict = field(default_factory=dict)
     run_args: tuple = ()
+    shared_gateway: bool = False  # True starts the container with `gateway run`, as releases before did
 
     def __post_init__(self):
         self.volume = self.name = self.tag
@@ -98,7 +115,7 @@ class Stack:
         flags = [a for k, v in self.environment().items() for a in ("-e", f"{k}={v}")]
         docker("run", "-d", "--name", self.name, "--network", self.tag, "--restart", "unless-stopped",
                "-p", "127.0.0.1::8910", "-v", f"{self.volume}:/opt/data", *self.run_args, *flags,
-               image or self.image, "gateway", "run")
+               image or self.image, *(("gateway", "run") if self.shared_gateway else ("sleep", "infinity")))
         if wait:
             self.wait_healthy()
 
@@ -132,6 +149,26 @@ class Stack:
 
     def read(self, path: str) -> str:
         return self.sh(f"cat '/opt/data/{path}'")
+
+    def shared_gateway_up(self) -> bool:
+        return self.sh("/command/s6-svstat -o up /run/hermes-service/gateway-default") == "true"
+
+    def gateway_processes(self) -> list[str]:
+        """The profile of every gateway process, `default` for the shared one."""
+        return json.loads(self.py(
+            "import json\nfrom pathlib import Path\nfound = []\n"
+            "for p in Path('/proc').glob('[0-9]*'):\n"
+            "    try: argv = (p / 'cmdline').read_bytes().decode().split('\\0')\n"
+            "    except OSError: continue\n"
+            "    if 'python' in argv[0] and 'gateway' in argv and argv[argv.index('gateway') + 1:][:1] == ['run']:\n"
+            "        found.append(next((a for a in argv if a.startswith('frank-')), 'default'))\n"
+            "print(json.dumps(sorted(found)))"))
+
+    def listeners(self) -> list[tuple[str, int, str]]:
+        """(hex address, port, owner) of every listening TCP socket but Docker's own DNS on 127.0.0.11.
+        The owner is the s6 slot whose process holds the socket, or `?` for any other process."""
+        return [tuple(row) for row in json.loads(docker(
+            "exec", "-i", "--user", "hermes", self.name, PY, "-", stdin=LISTENERS))]
 
     def profile_env(self, name: str) -> dict:
         lines = [ln for ln in self.read(f"profiles/{name}/.env").splitlines() if "=" in ln and ln[0] != "#"]
