@@ -3,7 +3,6 @@ while frank-control runs, not only at container start, creation and refresh."""
 import json
 import subprocess
 import threading
-import time
 from pathlib import Path
 
 import hermes_yaml as yaml
@@ -140,7 +139,8 @@ def test_any_error_in_the_check_counts_as_failing(home, monkeypatch, breakage):
 
 
 def test_one_assistants_error_never_skips_the_others(home, monkeypatch):
-    first, second = _valid(home, "frank-aaa-admin"), _valid(home, "frank-bbb-admin")
+    _valid(home, "frank-aaa-admin")
+    second = _valid(home, "frank-bbb-admin")
     gateways = FakeGateways(up={"frank-aaa-admin", "frank-bbb-admin"})
     _break(second)
     real_is_blocked = profile_policy.is_blocked
@@ -270,6 +270,23 @@ def test_a_park_file_that_cannot_be_removed_starts_it_and_is_retried(home, monke
     assert not (profile / "gateway.parked").exists() and loop.health()["blocked"] == 0
 
 
+def test_a_gateway_stopped_on_a_read_only_folder_starts_again_once_the_lists_pass(home, monkeypatch):
+    """Nothing reached the disk, so only the loop's memory knows it stopped this gateway."""
+    profile = _valid(home, "frank-aaa-admin")
+    gateways = FakeGateways(up={"frank-aaa-admin"})
+    _break(profile)
+
+    def read_only(profile_dir, reason):
+        raise OSError("read-only")
+    monkeypatch.setattr(profile_policy, "block_profile", read_only)
+    loop = _reconciler(home, gateways)
+    loop.run_round()
+    assert "frank-aaa-admin" not in gateways.up and not profile_policy.is_blocked(profile)
+    _fix(profile)
+    loop.run_round()
+    assert "frank-aaa-admin" in gateways.up and loop.health()["blocked"] == 0
+
+
 # -- work only on change ---------------------------------------------------------------------------
 
 def test_a_quiet_round_spawns_no_process(home, no_spawn):
@@ -310,11 +327,9 @@ def test_the_round_waits_for_an_assistant_that_is_being_refreshed(home):
     try:
         worker = threading.Thread(target=loop.run_round)
         worker.start()
-        deadline = time.monotonic() + 5
-        while ("stop", "frank-aaa-admin") not in gateways.calls and time.monotonic() < deadline:
-            time.sleep(0.01)
-        assert ("stop", "frank-aaa-admin") in gateways.calls  # another assistant is not held up
-        time.sleep(0.1)
+        from tests.waiting import wait_until
+        wait_until(lambda: ("stop", "frank-aaa-admin") in gateways.calls, timeout=5)  # not held up
+        worker.join(0.2)
         assert ("stop", "frank-bbb-admin") not in gateways.calls and worker.is_alive()
     finally:
         lock.release()

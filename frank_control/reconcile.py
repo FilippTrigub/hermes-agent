@@ -100,7 +100,7 @@ def check_profile(
     name = profile_dir.name
     try:
         profile_policy.verify_tool_lists(profile_dir)
-    except Exception as exc:  # any error is a failing check: broken YAML, unreadable file, timeout
+    except Exception as exc:  # health: allow BLE001 -- any error in the check is a failing check (SEC-5)
         reason = str(exc) or type(exc).__name__
     else:
         return Check(name=name, passed=True)
@@ -110,13 +110,13 @@ def check_profile(
         if stop_if():
             with held():
                 stopped = bool(stop(name))
-    except Exception:  # the block below must still be attempted
+    except Exception:  # health: allow BLE001 -- a failed stop is reported; the block below must still run
         stopped = False
     block_error = ""
     try:
         if not profile_policy.is_fully_blocked(profile_dir):
             profile_policy.block_profile(profile_dir, reason)
-    except Exception as exc:
+    except Exception as exc:  # health: allow BLE001 -- reported in the result; the stop already ran
         block_error = str(exc) or type(exc).__name__
     return Check(name=name, passed=False, reason=reason, stopped=stopped, block_error=block_error)
 
@@ -155,10 +155,11 @@ class Reconciler:
                 with profile_lock(name):
                     if not self._check(profile_dir):
                         failing.add(name)
-                    elif profile_policy.is_blocked(profile_dir):
+                    elif name in self._blocked or profile_policy.is_blocked(profile_dir):
+                        # In memory too: a gateway stopped on a read-only folder has no block on disk.
                         waiting[name] = profile_dir
-            except Exception as exc:  # one profile's error never skips the others
-                logger.error("profile %s: re-check failed: %s", name, exc)
+            except Exception:  # one profile's error never skips the others
+                logger.exception("profile %s: re-check failed", name)
                 failing.add(name)
         recovered, failed_again = self._recover_one(waiting)
         self._failing = frozenset(failing | failed_again)
@@ -198,9 +199,9 @@ class Reconciler:
                 if result.running:
                     try:
                         self._gateway.start(name)
-                    except Exception as exc:
-                        logger.error("profile %s: its gateway could not be started: %s", name, type(exc).__name__)
+                    except Exception:  # still decides below whether it stays blocked
+                        logger.exception("profile %s: its gateway could not be started", name)
                 return (set() if profile_policy.is_blocked(profile_dir) else {name}), set()
-        except Exception as exc:
-            logger.error("profile %s: recovery failed: %s", name, exc)
+        except Exception:  # one profile's error never stops the loop
+            logger.exception("profile %s: recovery failed", name)
             return set(), set()

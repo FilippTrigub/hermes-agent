@@ -404,7 +404,7 @@ def _gateway_up(profile_name: str) -> bool:
 
     try:
         return S6ServiceManager().is_running(f"{S6_SERVICE_PREFIX}{profile_name}")
-    except Exception:
+    except Exception:  # health: allow BLE001 -- unknown counts as up, so the stop still runs
         return True
 
 

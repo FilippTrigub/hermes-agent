@@ -1,7 +1,6 @@
 """frank-control runs the re-check loop (frank_control/reconcile.py) and reports it on GET /health."""
 import socket
 import threading
-import time
 
 import hermes_yaml as yaml
 import pytest
@@ -54,7 +53,7 @@ def _break(home, name):
 
 
 def test_health_has_exactly_the_three_keys_and_no_names(frank):
-    app_mod, home, up, _ = frank
+    app_mod, home, _, _ = frank
     client = TestClient(app_mod.app)
     assert _provision(client).status_code == 200
     _break(home, "frank-camp-a-volunteer")
@@ -81,7 +80,7 @@ def test_health_reads_no_files(frank, monkeypatch):
 
 def test_the_start_round_runs_before_requests_are_served(frank):
     """A frank-control restart (s6 brings it back after a kill) stops a gateway left on failing lists."""
-    app_mod, home, up, calls = frank
+    app_mod, home, _, calls = frank
     client = TestClient(app_mod.app)
     assert _provision(client).status_code == 200
     _break(home, "frank-camp-a-admin")
@@ -97,7 +96,7 @@ def test_the_start_round_runs_before_requests_are_served(frank):
 
 
 def test_a_provision_waits_for_the_loop_on_the_same_assistant(frank):
-    app_mod, home, up, calls = frank
+    app_mod = frank[0]
     from frank_control import reconcile
     client = TestClient(app_mod.app)
     assert _provision(client).status_code == 200
@@ -107,7 +106,7 @@ def test_a_provision_waits_for_the_loop_on_the_same_assistant(frank):
     try:
         worker = threading.Thread(target=lambda: done.append(_provision(client, refresh=True).status_code))
         worker.start()
-        time.sleep(0.3)
+        worker.join(0.3)
         assert done == [] and worker.is_alive()
     finally:
         lock.release()
