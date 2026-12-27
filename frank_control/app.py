@@ -271,7 +271,8 @@ def _write_env(profile_dir: Path, values: dict[str, str]) -> None:
 def _write_soul(profile_dir: Path, role: str, campaign_slug: str) -> None:
     template_path = Path(__file__).parent / "templates" / role / "SOUL.md"
     text = template_path.read_text().replace("{{CAMPAIGN_SLUG}}", campaign_slug)
-    (profile_dir / "SOUL.md").write_text(text)
+    # Whole or not at all: the running gateway reads it for every chat.
+    profile_policy._write_atomically(profile_dir / "SOUL.md", text)
 
 
 def _refresh_profile(profile_dir: Path, role: str, campaign_slug: str) -> None:
@@ -711,7 +712,11 @@ def _provision_role(
 ) -> tuple[dict[str, Any], Optional[int]]:
     """One role: (its entry in the response, the port of the gateway this call started, if any).
     Raises ``_RoleFailed`` with the role's code."""
-    if profiles_mod.profile_exists(name):
+    exists = profiles_mod.profile_exists(name)
+    # The port is written last, so a profile without one is a creation that was cut off: it is completed
+    # below. Not by a refresh, whose MCP key is a placeholder.
+    cut_off = exists and not body.refresh and not _read_env(profiles_mod.get_profile_dir(name)).get("API_SERVER_PORT")
+    if exists and not cut_off:
         profile_dir = profiles_mod.get_profile_dir(name)
         if body.refresh:
             _refresh_profile(profile_dir, role, slug)
@@ -728,14 +733,18 @@ def _provision_role(
         entry = {"name": name, "already_existed": True, **({"refreshed": True} if body.refresh else {})}
         return entry, _check_and_start(profile_dir, name, role, timer, running=running, unpark=True)
 
-    path = profiles_mod.create_profile(
-        name=name,
-        clone_from=None,
-        clone_config=False,
-        no_skills=True,
-        seed_model=False,  # the model comes from FRANK_MODEL_*, never from the root profile
-        description=f"Frank campaign {slug} ({role})",
-    )
+    if cut_off:
+        path = profiles_mod.get_profile_dir(name)
+        _stop_unfinished(name, role, timer)
+    else:
+        path = profiles_mod.create_profile(
+            name=name,
+            clone_from=None,
+            clone_config=False,
+            no_skills=True,
+            seed_model=False,  # the model comes from FRANK_MODEL_*, never from the root profile
+            description=f"Frank campaign {slug} ({role})",
+        )
     _write_soul(path, role, slug)
     tools = ADMIN_TOOLS if role == "admin" else VOLUNTEER_TOOLS
     _write_mcp_and_model(
@@ -750,8 +759,21 @@ def _provision_role(
         "API_SERVER_PORT": str(port),
         "API_SERVER_KEY": secrets.token_urlsafe(32),
     })
-    _check_and_start(path, name, role, timer, running=False, unpark=False)
+    # What was cut off may have been parked since, by the start check or the re-check loop.
+    _check_and_start(path, name, role, timer, running=False, unpark=cut_off)
     return {"name": name, "already_existed": False, "port": port}, port
+
+
+def _stop_unfinished(name: str, role: str, timer: _HeldTimer) -> None:
+    """Stop a gateway that came up before its profile had a port: it reads the port only when it
+    starts, and ``gateway start`` does nothing to one that is up."""
+    if not _gateway_up(name):
+        return
+    with timer.held(role):
+        stopped = _stop_gateway(name)
+    if not stopped:
+        logger.error("profile %s: its unfinished gateway could not be stopped", name)
+        raise _RoleFailed("stop_failed")
 
 
 def _check_and_start(profile_dir: Path, name: str, role: str, timer: _HeldTimer, *, running: bool,
@@ -866,6 +888,8 @@ async def chat(payload: ChatRequest, request: Request):
     port = env.get("API_SERVER_PORT")
     api_key = env.get("API_SERVER_KEY")
     if not port or not api_key:
+        if _provision_lock.locked():  # probably being created: the caller provisions, in turn, and retries
+            raise HTTPException(status_code=404, detail=f"profile {name} not provisioned")
         raise HTTPException(
             status_code=409, detail=f"profile {name} has no API server configured"
         )

@@ -352,6 +352,96 @@ def test_a_loop_that_closes_during_a_start_waits_for_it_and_begins_no_other(fran
     assert not (home / "profiles" / "frank-camp-b-admin").exists()
 
 
+# -- a profile that is only half there -------------------------------------------------------------
+
+def test_a_chat_to_a_profile_being_created_gets_the_answer_frank_ingest_repairs(frank, monkeypatch):
+    """404 "not provisioned": frank-ingest then provisions, which waits its turn, and asks again."""
+    app_mod, _, _ = frank
+    reached, go = threading.Event(), threading.Event()
+    write = app_mod._write_mcp_and_model
+
+    def held_write(path, **kwargs):  # the folder exists, its port and key do not
+        reached.set()
+        assert go.wait(WAIT_S)
+        write(path, **kwargs)
+    monkeypatch.setattr(app_mod, "_write_mcp_and_model", held_write)
+
+    async def scenario():
+        async with _client(app_mod) as client:
+            pending = asyncio.create_task(_provision(client, "camp-a"))
+            assert await asyncio.to_thread(reached.wait, WAIT_S)
+            answer = await _chat(client, "camp-a", stream=True)
+            go.set()
+            return answer, await pending
+
+    answer, provisioned = asyncio.run(scenario())
+    assert (answer.status_code, answer.json()) == (404, {"detail": "profile frank-camp-a-admin not provisioned"})
+    assert provisioned.status_code == 200
+
+
+@pytest.mark.parametrize("step", ["_write_soul", "_write_mcp_and_model", "_allocate_port"])
+@pytest.mark.parametrize("parked", [True, False])
+def test_a_retry_completes_a_creation_that_was_cut_off(frank, monkeypatch, step, parked):
+    """A service killed between creating the folder and writing the port. The next container start or
+    re-check round parks what is left; the retry's key is the one written, so it counts as created."""
+    import hermes_yaml as yaml
+    from frank_control import profile_policy
+    app_mod, home, starts = frank
+    name, stopped = "frank-camp-a-admin", []
+    monkeypatch.setattr(app_mod, "_stop_gateway", lambda n: stopped.append(n) or starts.up.discard(n) or True)
+
+    class Killed(BaseException):
+        pass
+
+    def killed(*args, **kwargs):
+        raise Killed
+
+    async def scenario():
+        with monkeypatch.context() as cut:
+            cut.setattr(app_mod, step, killed)
+            with pytest.raises(Killed):
+                app_mod._provision_blocking(app_mod.ProvisionRequest(
+                    campaign_id="camp-a", campaign_slug="camp-a", mcp_url="https://app.example.invalid/api/mcp",
+                    mcp_api_key="first-key"), "camp-a", app_mod._HeldTimer(), 0.0)
+        if parked:
+            profile_policy.block_profile(home / "profiles" / name, "unfinished")
+        async with _client(app_mod) as client:
+            # A refresh's key is a placeholder: it completes nothing, but may start what is there.
+            await _provision(client, "camp-a", refresh=True)
+            assert "API_SERVER_PORT" not in _env(app_mod, home, name)
+            was_up = name in starts.up
+            starts.calls.clear()
+            stopped.clear()
+            return was_up, await _provision(client, "camp-a")
+
+    was_up, retry = asyncio.run(scenario())
+    # A gateway that came up without a port is stopped first: a start does nothing to a running one.
+    assert was_up == (step == "_allocate_port") and stopped == ([name] if was_up else [])
+    assert starts.calls == [name]
+    assert retry.status_code == 200, retry.text
+    entry = retry.json()["profiles"]["admin"]
+    assert entry == {"name": name, "already_existed": False, "port": int(_env(app_mod, home, name)["API_SERVER_PORT"])}
+    config = yaml.safe_load((home / "profiles" / name / "config.yaml").read_text())
+    assert config["mcp_servers"]["frank-ingest"]["headers"]["x-api-key"] == "key-camp-a"
+    assert name in starts.up and not profile_policy.is_blocked(home / "profiles" / name)
+
+
+def test_a_refresh_never_shows_a_chat_an_empty_prompt(frank):
+    """The gateway reads SOUL.md for every chat, also while a refresh rewrites it."""
+    app_mod, home, _ = frank
+    soul = home / "profiles" / "frank-camp-a-admin" / "SOUL.md"
+
+    async def scenario():
+        async with _client(app_mod) as client:
+            assert (await _provision(client, "camp-a")).status_code == 200
+            before = soul.stat().st_ino
+            assert (await _provision(client, "camp-a", refresh=True)).status_code == 200
+            return before, soul.stat().st_ino
+
+    before, after = asyncio.run(scenario())
+    assert before != after  # moved in place whole, not truncated and rewritten
+
+
 # -- a park just before a chat is passed on -------------------------------------------------------
 
 @pytest.mark.parametrize("stream", [True, False])
