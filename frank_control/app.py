@@ -594,20 +594,6 @@ class ProvisionRequest(BaseModel):
     refresh: bool = False
 
 
-def _check_capacity(slug: str, profiles_mod: Any) -> None:
-    """Refuse a campaign with no profile yet when the host holds its cap; one with either role passes.
-
-    Nothing may await between this and the profile creation, or two requests could take the same
-    slot. Moving provisioning to a thread needs this inside the same lock (see _allocate_port)."""
-    if any(profiles_mod.profile_exists(_profile_name(slug, role)) for role in _ROLES):
-        return
-    cap = capacity.read_cap()
-    used = capacity.count_campaigns(_profiles_root())
-    if cap is not None and used >= cap:
-        logger.warning("frank provision refused: campaign=%s reason=capacity cap=%d used=%d", slug, cap, used)
-        raise HTTPException(status_code=503, detail={"reason": "capacity", "cap": cap, "used": used})
-
-
 @app.post("/frank/provision")
 async def provision(body: ProvisionRequest, request: Request) -> Any:
     """Each role is provisioned on its own: a failure in one never skips the other. All passing, the
@@ -621,8 +607,10 @@ async def provision(body: ProvisionRequest, request: Request) -> Any:
     from hermes_cli import profiles as profiles_mod
 
     slug = _validate_slug(body.campaign_slug)
-    if not body.refresh:
-        _check_capacity(slug, profiles_mod)
+    if not body.refresh and not any(profiles_mod.profile_exists(_profile_name(slug, role)) for role in _ROLES):
+        # Nothing may await between this and the profile creation, or two requests could take the same
+        # slot. Moving provisioning to a thread needs this inside the same lock (see _allocate_port).
+        capacity.refuse_when_full(slug, _profiles_root())
     timer = _HeldTimer()
     failure: Optional[BaseException] = None
     failures: dict[str, str] = {}
