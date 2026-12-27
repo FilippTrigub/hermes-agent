@@ -1,8 +1,7 @@
-"""/frank/provision reports how long it held the request thread in blocking gateway calls.
+"""/frank/provision reports how long it spent in blocking gateway calls.
 
-Gateway start and stop run synchronously inside the async handler, so while they run every other
-campaign's streaming chat waits. Each provision logs the held seconds per role, and returns the
-total as ``held_seconds``, so a slow or hung start shows up in the logs and at the caller.
+Each provision logs the held seconds per role, and returns the total as ``held_seconds``, so a slow or
+hung gateway start or stop shows up in the logs and at the caller.
 """
 import logging
 import subprocess

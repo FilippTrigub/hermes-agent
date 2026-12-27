@@ -226,9 +226,8 @@ def _used_ports() -> set[int]:
 
 
 def _allocate_port() -> int:
-    # Runs on the single event loop, and nothing awaits between this read and the caller's
-    # _write_env, so two provisions cannot pick the same port. Moving provisioning to a thread
-    # needs a lock around the read-allocate-write sequence first.
+    # The caller holds _provision_lock from this read until its _write_env, so two provisions cannot
+    # pick the same port.
     used = _used_ports()
     for port in _PORT_RANGE:
         if port not in used:
@@ -395,9 +394,8 @@ def _write_mcp_and_model(
 
 
 def _start_gateway(profile_name: str) -> None:
-    # Blocking on purpose: provisioning runs on the single event loop with no await between port
-    # read and write (see _allocate_port). Do not move this to a thread without a lock around the
-    # provision body. While it runs, other requests wait; provision() logs how long.
+    # Blocks for seconds, up to a minute when a start hangs: call it from a worker thread, never on
+    # the event loop, which serves every campaign's chat.
     #
     # create_profile announces the new profile to the host gateway before its config.yaml says
     # `gateway.standalone`, so the host may have adopted it; `gateway start` refuses a profile the
@@ -494,7 +492,7 @@ def _verify_or_block(profile_dir: Path, *, running: bool, timer: Optional[_HeldT
 # Held-time accounting for blocking gateway calls
 # ---------------------------------------------------------------------------
 
-# A provision that held the request thread longer than this logs at WARNING.
+# A provision that spent longer than this in gateway calls logs at WARNING.
 _HELD_WARN_S = 20.0
 
 
@@ -534,8 +532,10 @@ def _outcome(exc: Optional[BaseException], failures: Optional[dict[str, str]] = 
 
 
 def _log_provision(*, kind: str, campaign_slug: str, profiles: dict[str, str], timer: _HeldTimer,
-                   exc: Optional[BaseException], failures: Optional[dict[str, str]] = None) -> None:
-    """One line per provision: kind, profile names, held seconds per role, outcome.
+                   exc: Optional[BaseException], failures: Optional[dict[str, str]] = None,
+                   queued_s: float = 0.0) -> None:
+    """One line per provision: kind, profile names, held seconds per role, outcome, and the seconds it
+    waited for other provisions first (``queued``, not part of ``held``).
 
     ``profiles`` maps role to profile name; ``failures`` maps a failed role to its code. Logs no
     keys, environment or command output.
@@ -547,8 +547,8 @@ def _log_provision(*, kind: str, campaign_slug: str, profiles: dict[str, str], t
     level = logging.WARNING if total > _HELD_WARN_S else logging.INFO
     logger.log(
         level,
-        "frank provision: campaign=%s kind=%s held=%.3fs %s outcome=%s",
-        campaign_slug, kind, total, per_role, _outcome(exc, failures),
+        "frank provision: campaign=%s kind=%s held=%.3fs %s outcome=%s queued=%.3fs",
+        campaign_slug, kind, total, per_role, _outcome(exc, failures), queued_s,
     )
 
 
@@ -594,6 +594,23 @@ class ProvisionRequest(BaseModel):
     refresh: bool = False
 
 
+# Each passing role's response entry, the ports of the gateways started, each failed role's code.
+_Provisioned = tuple[dict[str, Any], list[int], dict[str, str]]
+
+# Held by one provision from its cap check to its last gateway start, so provisions never overlap: two
+# cannot take the same port or the same last slot, and one campaign is never created twice.
+_provision_lock = asyncio.Lock()
+_provision_tasks: set[asyncio.Task] = set()  # keeps a provision whose caller went away referenced
+
+
+async def _provision_in_turn(body: ProvisionRequest, slug: str, timer: _HeldTimer) -> _Provisioned:
+    """Wait for earlier provisions, then run this one in a worker thread: its file writes and child
+    processes never hold the event loop."""
+    asked = time.monotonic()
+    async with _provision_lock:
+        return await asyncio.to_thread(_provision_blocking, body, slug, timer, time.monotonic() - asked)
+
+
 @app.post("/frank/provision")
 async def provision(body: ProvisionRequest, request: Request) -> Any:
     """Each role is provisioned on its own: a failure in one never skips the other. All passing, the
@@ -604,33 +621,16 @@ async def provision(body: ProvisionRequest, request: Request) -> Any:
     A new campaign on a host at its cap is a 503 with ``{"detail": {"reason": "capacity", "cap",
     "used"}}``, before anything is created."""
     _check_auth(request)
-    from hermes_cli import profiles as profiles_mod
-
     slug = _validate_slug(body.campaign_slug)
-    if not body.refresh and not any(profiles_mod.profile_exists(_profile_name(slug, role)) for role in _ROLES):
-        # Nothing may await between this and the profile creation, or two requests could take the same
-        # slot. Moving provisioning to a thread needs this inside the same lock (see _allocate_port).
-        capacity.refuse_when_full(slug, _profiles_root())
     timer = _HeldTimer()
-    failure: Optional[BaseException] = None
-    failures: dict[str, str] = {}
-    try:
-        created, started_ports, failures = _provision_roles(body, slug, timer, profiles_mod)
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
-        _log_provision(
-            kind="refresh" if body.refresh else "create",
-            campaign_slug=slug,
-            profiles={role: _profile_name(slug, role) for role in _ROLES},
-            timer=timer,
-            exc=failure,
-            failures=failures,
-        )
+    # A task of its own, shielded: a thread cannot be interrupted, so when this request is cancelled the
+    # provision still runs to its end and only then lets the next one begin.
+    task = asyncio.create_task(_provision_in_turn(body, slug, timer))
+    _provision_tasks.add(task)
+    task.add_done_callback(_provision_tasks.discard)
+    created, started_ports, failures = await asyncio.shield(task)
 
-    # Only the gateways this call started. The listen-wait awaits, so it does not hold other
-    # requests and is not counted.
+    # Only the gateways this call started. Outside the lock: the next provision need not wait for it.
     await _wait_until_listening(started_ports)
     if failures:
         return JSONResponse(status_code=500, content={
@@ -650,9 +650,36 @@ async def provision(body: ProvisionRequest, request: Request) -> Any:
     }
 
 
+def _provision_blocking(body: ProvisionRequest, slug: str, timer: _HeldTimer, queued_s: float) -> _Provisioned:
+    """The cap check, both roles and the log line; the caller holds ``_provision_lock``."""
+    from hermes_cli import profiles as profiles_mod
+
+    if not body.refresh and not any(profiles_mod.profile_exists(_profile_name(slug, role)) for role in _ROLES):
+        # Under the same lock as the profile creation below, or two requests could take the same slot.
+        capacity.refuse_when_full(slug, _profiles_root())
+    failure: Optional[BaseException] = None
+    failures: dict[str, str] = {}
+    try:
+        created, started_ports, failures = _provision_roles(body, slug, timer, profiles_mod)
+        return created, started_ports, failures
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        _log_provision(
+            kind="refresh" if body.refresh else "create",
+            campaign_slug=slug,
+            profiles={role: _profile_name(slug, role) for role in _ROLES},
+            timer=timer,
+            exc=failure,
+            failures=failures,
+            queued_s=queued_s,
+        )
+
+
 def _provision_roles(
     body: ProvisionRequest, slug: str, timer: _HeldTimer, profiles_mod: Any
-) -> tuple[dict[str, Any], list[int], dict[str, str]]:
+) -> _Provisioned:
     """Create, or refresh, each role's profile and start its gateway; blocking calls are timed.
 
     Returns (each passing role's response entry, the ports of the gateways started, each failed
@@ -810,6 +837,10 @@ class ChatRequest(BaseModel):
     body: dict[str, Any]
 
 
+class _ParkedMeanwhile(Exception):
+    """The profile was parked after its chat's answer had begun, so there is no status left to send."""
+
+
 @app.post("/frank/chat")
 async def chat(payload: ChatRequest, request: Request):
     _check_auth(request)
@@ -826,11 +857,12 @@ async def chat(payload: ChatRequest, request: Request):
     if not profiles_mod.profile_exists(name):
         raise HTTPException(status_code=404, detail=f"profile {name} not provisioned")
     profile_dir = profiles_mod.get_profile_dir(name)
+    env = _read_env(profile_dir)
     # A parked profile (its tool lists could not be applied) is not served, even while a gateway
-    # that has not stopped yet would still answer.
+    # that has not stopped yet would still answer. Checked last: provisioning and the re-check loop
+    # park from other threads.
     if profiles_mod.profile_is_parked(profile_dir):
         raise HTTPException(status_code=409, detail=f"profile {name} is parked")
-    env = _read_env(profile_dir)
     port = env.get("API_SERVER_PORT")
     api_key = env.get("API_SERVER_KEY")
     if not port or not api_key:
@@ -852,6 +884,10 @@ async def chat(payload: ChatRequest, request: Request):
 
     async def _relay():
         async with httpx.AsyncClient(timeout=120.0) as client:
+            # Again, because this runs after the status went out. The answer then ends without text, as
+            # one from a gateway that is down does.
+            if profiles_mod.profile_is_parked(profile_dir):
+                raise _ParkedMeanwhile(f"profile {name} is parked")
             async with client.stream("POST", upstream_url, json=payload.body, headers=headers) as resp:
                 async for chunk in resp.aiter_bytes():
                     yield chunk

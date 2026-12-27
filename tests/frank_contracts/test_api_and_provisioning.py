@@ -1,6 +1,7 @@
 """API-*, PROV-*: the frank_control HTTP surface and what provisioning writes to disk."""
 import json
 import time
+from itertools import pairwise
 
 import pytest
 from harness import MCP_URL, MODEL, MODEL_KEY, MODEL_URL, SECRET, http, wait_for
@@ -183,6 +184,26 @@ def test_other_campaigns_can_chat_while_one_is_being_provisioned(stack):
         assert stack.chat("camp-a", "admin", "SAY:still here").text == "still here"
         assert time.monotonic() - started < 10
         assert pending.result()["ok"] is True
+
+
+@pytest.mark.contract("PROV-7")
+def test_a_streaming_reply_keeps_flowing_while_another_campaign_is_provisioned(stack):
+    """The stub sends a chunk every 0.4 s, before, during and after the other campaign's two starts."""
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as pool:
+        stack.clear_log()
+        streaming = pool.submit(stack.chat, "camp-a", "admin", "SLOW:150")
+        wait_for(lambda: stack.model_calls("SLOW:150"), 30, "the reply to begin")
+        time.sleep(2)
+        began = time.monotonic()
+        held = stack.provision("camp-alongside")["held_seconds"]
+        ended = time.monotonic()
+        reply = streaming.result()
+    assert reply.done and "chunk149 " in reply.text
+    times = [at for at, _ in reply.deltas]
+    assert times[0] < began and times[-1] > ended, "the reply did not span the provision"
+    longest = max(b - a for a, b in pairwise(times) if b > began and a < ended)
+    assert longest < 2, f"the reply paused {longest:.1f} s; the gateway starts took {held:.1f} s"
 
 
 @pytest.mark.contract("PORT-2")
