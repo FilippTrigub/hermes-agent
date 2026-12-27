@@ -60,7 +60,7 @@ Details worth keeping:
 
 ## Deploying new images
 
-`deploy-frank.yml` (triggered on pushes to `frank-quincy-integration`): `docker buildx build --push` builds and pushes the image, then a step runs `az vm run-command invoke --command-id RunShellScript` against the VM. That remote script reads the **currently-running container's own** `HERMES_*`/`FRANK_*` env vars via `docker inspect`, then `docker pull`s the new image and recreates the container with the same env vars — so no secret values are ever passed through GitHub Actions. Requires the container to already be running (true after the one-off initial `docker run` below).
+`deploy-frank.yml` (triggered on pushes to `frank-quincy-integration`): `docker buildx build --push` builds and pushes the image, and the run records the image's digest in a notice titled `Image digest`. Then a step runs `az vm run-command invoke --command-id RunShellScript` against the VM. That remote script reads the **currently-running container's own** `HERMES_*`/`FRANK_*` env vars via `docker inspect`, then `docker pull`s the new image and recreates the container with the same env vars — so no secret values are ever passed through GitHub Actions. Requires the container to already be running (true after the one-off initial `docker run` below).
 
 Before recreating the container it archives `/opt/hermes-data` to `/opt/hermes-backups/<time>-<old tag>.tgz` with the container stopped, and afterwards it waits for `/health`; the job fails unless the script prints `FRANK_DEPLOY_OK`. Since Hermes v1.0.7 the previous image is a rollback **only together with that archive** (`docs/hermes-v1.0.7-migration.md`). The archives hold keys and conversations, and nothing deletes them.
 

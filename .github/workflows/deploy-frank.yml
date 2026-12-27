@@ -40,17 +40,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Azure login (OIDC)
-        uses: azure/login@v2
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
         with:
           client-id: ${{ secrets.AZURE_HERMES_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push image
         # NOT `az acr build`: ACR Tasks' classic builder doesn't support the
@@ -58,9 +58,14 @@ jobs:
         # live 2026-07-11 — az acr build fails at the uv COPY step with
         # "the --chmod option requires BuildKit"). az acr login reuses the
         # already-authenticated OIDC session from the step above.
+        #
+        # The notice records which image this run pushed. A rollout reads it from this run and fetches
+        # exactly that image; it depends on the notice's title and form.
         run: |
           az acr login --name quincyacreg
-          docker buildx build --push -t ${{ env.IMAGE }}:${{ github.sha }} .
+          docker buildx build --push --metadata-file "$RUNNER_TEMP/image.json" -t "$IMAGE:$GITHUB_SHA" .
+          digest=$(jq -er '."containerimage.digest" | select(test("\\Asha256:[0-9a-f]{64}\\z"))' "$RUNNER_TEMP/image.json")
+          echo "::notice title=Image digest::$IMAGE:$GITHUB_SHA@$digest"
 
       - name: Deploy new image to the VM
         run: |
