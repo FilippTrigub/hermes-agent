@@ -53,7 +53,7 @@ def copy_volume(src: str, dst: str, image: str) -> None:
 def upgraded():
     """Seed on the old image, stop it, back the volume up, start the new image on it."""
     old, new = image_from_env("FRANK_OLD_IMAGE"), image_from_env("FRANK_IMAGE")
-    s = Stack(new)
+    s = Stack(new, shared_gateway=True)  # production starts the old image with `gateway run`
     backup = s.volume + "-backup"
     s.extra_volumes.append(backup)
     try:
@@ -71,6 +71,7 @@ def upgraded():
         docker("stop", s.name)
         docker("rm", s.name)
         copy_volume(s.volume, backup, old)
+        s.shared_gateway = False
         s.start(new)
         yield {"s": s, "before": before, "backup": backup, "old": old, "schema": schema}
     finally:
@@ -158,6 +159,7 @@ def test_old_image_with_its_backup_is_fully_restored(upgraded):
     s.extra_volumes.append(s.volume)  # the upgraded data stays untouched beside the restored copy
     s.volume = s.volume + "-restored"
     copy_volume(upgraded["backup"], s.volume, upgraded["old"])
+    s.shared_gateway = True
     s.start(upgraded["old"])
     for slug, role in PROFILES:
         assert s.chat_when_ready(slug, role, "SAY:rolled back", timeout=120).text == "rolled back"

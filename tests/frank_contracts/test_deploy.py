@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 
 import pytest
-from harness import SECRET, Stack, docker, image_from_env
+from harness import SECRET, Stack, docker, image_from_env, wait_for
 
 pytestmark = pytest.mark.upgrade
 WORKFLOW = Path(__file__).parents[2] / ".github/workflows/deploy-frank.yml"
@@ -28,7 +28,7 @@ class Vm:
         self.tmp, self.id = tmp, uuid.uuid4().hex[:8]
         self.repo = f"frank-dep-{self.id}"
         self.backups = tmp / "hermes-backups"
-        self.s = Stack(f"{self.repo}:old")
+        self.s = Stack(f"{self.repo}:old", shared_gateway=True)  # production's command before this release
         self.s.name = f"frank-dep-{self.id}"
         self.s.volume = self.s.name
         docker("tag", image_from_env("FRANK_OLD_IMAGE"), f"{self.repo}:stale")
@@ -74,6 +74,9 @@ class Vm:
         if done.returncode == 0:
             self.s.wait_healthy()
         return done
+
+    def command(self) -> list[str]:
+        return docker("inspect", self.s.name, "--format", "{{join .Config.Cmd \" \"}}").split()
 
     def env(self) -> set[str]:
         out = docker("inspect", self.s.name, "--format", "{{range .Config.Env}}{{println .}}{{end}}")
@@ -138,6 +141,9 @@ def test_the_real_deploy_script_upgrades_the_vm(vm):
     assert vm.backups.stat().st_mode & 0o777 == 0o700
     kept = sorted(p.name for p in vm.backups.iterdir())
     assert len(kept) == 3 and kept[:2] == OLDER_ARCHIVES[2:] and kept[2].endswith("-old.tgz"), kept
+    # DEP-7: without the setting the shared gateway is gone, though it ran on this data until now
+    assert vm.command() == ["sleep", "infinity"]
+    assert vm.s.gateway_processes() == ["frank-camp-a-admin", "frank-camp-a-volunteer"]
     # DEP-5: the deploy reported success only once every assistant answered a request
     assert "assistants answering: 2 of 2" in done.stdout
     for role in ("admin", "volunteer"):
@@ -176,3 +182,16 @@ def test_the_backup_the_deploy_made_restores_the_old_version(vm):
     vm.s.start(f"{vm.repo}:old")
     assert vm.s.chat_when_ready("camp-a", "admin", "SAY:rolled back").text == "rolled back"
     assert "before the deploy" in str(vm.s.sql("frank-camp-a-admin", "select content from messages"))
+
+
+@pytest.mark.contract("DEP-7")
+def test_the_setting_brings_the_shared_gateway_back_and_is_carried_over(vm):
+    """Runs last in this module: it leaves the stack on the new image."""
+    vm.s.env["FRANK_SHARED_GATEWAY"] = "true"
+    vm.s.recreate(f"{vm.repo}:old")
+    done = vm.deploy("new")
+    assert done.returncode == 0, done.stderr[-3000:]
+    assert vm.command() == ["gateway", "run"] and "FRANK_SHARED_GATEWAY=true" in vm.env()
+    wait_for(lambda: "default" in vm.s.gateway_processes(), 60, "the shared gateway")
+    for secret in (SECRET, vm.s.environment()["FRANK_MODEL_API_KEY"]):
+        assert secret not in done.stdout + done.stderr

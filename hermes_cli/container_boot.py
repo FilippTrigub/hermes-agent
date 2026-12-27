@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, Sequence
 
-from hermes_cli.gateway_multiplex_s6 import AUTOSTART_STATES as _AUTOSTART_STATES, fold_named_slot_intent
-from utils import atomic_json_write
+from hermes_cli.gateway_multiplex_s6 import AUTOSTART_STATES as _AUTOSTART_STATES, FoldDecision, fold_named_slot_intent
+from utils import atomic_json_write, env_var_enabled
 
 log = logging.getLogger(__name__)
 
@@ -127,12 +127,14 @@ def reconcile_profile_gateways(
     # looks healthy while nothing is listening.
     fold = fold_named_slot_intent(
         default_prior_state, ((name, prior) for name, _dir, prior in named if name not in standalone))
+    argv = tuple(container_argv) if container_argv is not None else _read_container_argv()
+    if _runs_without_shared_gateway(argv):
+        fold = FoldDecision(folded=(), root_should_start=False)
     folded, default_should_start = list(fold.folded), fold.root_should_start
     # A foreground `gateway run --no-supervise` CMD IS the container's one gateway; booting the
     # s6 root slot from persisted intent as well puts two pollers on one bot token (#152152).
     # A standalone profile's foreground gateway serves only that profile, so the root slot stays.
-    foreground = _foreground_gateway_profile(
-        tuple(container_argv) if container_argv is not None else _read_container_argv(), hermes_home)
+    foreground = _foreground_gateway_profile(argv, hermes_home)
     if foreground is not None and foreground not in standalone:
         default_should_start = False
     if folded and default_prior_state not in _AUTOSTART_STATES:
@@ -267,6 +269,13 @@ def _is_legacy_gateway_run_request(argv: Sequence[str]) -> bool:
     if gateway_run_no_supervise(args):
         return False
     return len(args) >= 2 and args[0] == "gateway" and args[1] == "run"
+
+
+def _runs_without_shared_gateway(argv: Sequence[str]) -> bool:
+    """Frank: every campaign profile has a gateway of its own, so the root slot runs only when the
+    container command is ``gateway run``. With an idle command (``sleep infinity``) it stays down even
+    when the volume still records it as running, and takes over no profile's run intent."""
+    return env_var_enabled("HERMES_FRANK_CONTROL") and not _is_legacy_gateway_run_request(argv)
 
 
 def _foreground_gateway_profile(argv: Sequence[str], hermes_home: Path) -> str | None:

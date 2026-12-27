@@ -40,17 +40,17 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Azure login (OIDC)
-        uses: azure/login@v2
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
         with:
           client-id: ${{ secrets.AZURE_HERMES_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Build and push image
         # NOT `az acr build`: ACR Tasks' classic builder doesn't support the
@@ -58,9 +58,14 @@ jobs:
         # live 2026-07-11 — az acr build fails at the uv COPY step with
         # "the --chmod option requires BuildKit"). az acr login reuses the
         # already-authenticated OIDC session from the step above.
+        #
+        # The notice records which image this run pushed. A rollout reads it from this run and fetches
+        # exactly that image; it depends on the notice's title and form.
         run: |
           az acr login --name quincyacreg
-          docker buildx build --push -t ${{ env.IMAGE }}:${{ github.sha }} .
+          docker buildx build --push --metadata-file "$RUNNER_TEMP/image.json" -t "$IMAGE:$GITHUB_SHA" .
+          digest=$(jq -er '."containerimage.digest" | select(test("\\Asha256:[0-9a-f]{64}\\z"))' "$RUNNER_TEMP/image.json")
+          echo "::notice title=Image digest::$IMAGE:$GITHUB_SHA@$digest"
 
       - name: Deploy new image to the VM
         run: |
@@ -87,10 +92,43 @@ jobs:
               | grep -E '^(HERMES_|FRANK_)' \
               | grep -vxFf <(docker image inspect "$RUNNING" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep .)
           )
+
+          # An operator changes these settings with a file on the host, applied by the next deploy and
+          # then deleted: NAME=value adds or replaces a setting, a bare NAME removes it. See
+          # docs/azure-deployment.md. Tracing OFF: the values can be secrets, and this log is public.
+          ENV_CHANGES=/opt/hermes-env-changes
+          set +x
+          if [ -f "$ENV_CHANGES" ]; then
+            if grep -qvE '^(HERMES|FRANK)_[A-Z0-9_]+(=.*)?$' "$ENV_CHANGES"; then
+              echo "FRANK_DEPLOY_FAILED: malformed line in $ENV_CHANGES, nothing was changed"
+              exit 1
+            fi
+            while IFS= read -r change || [ -n "$change" ]; do
+              name="${change%%=*}"
+              KEPT=()
+              for v in "${ENV_VARS[@]}"; do
+                [ "${v%%=*}" = "$name" ] || KEPT+=("$v")
+              done
+              ENV_VARS=("${KEPT[@]}")
+              [ "$change" = "$name" ] || ENV_VARS+=("$change")
+            done < "$ENV_CHANGES"
+            echo "applied the setting changes in $ENV_CHANGES"
+          fi
           ENV_FLAGS=()
           for v in "${ENV_VARS[@]}"; do
             ENV_FLAGS+=(-e "$v")
           done
+
+          # Whether this host also runs the shared host gateway, which serves no campaign assistant.
+          # Off unless FRANK_SHARED_GATEWAY says otherwise; the setting is carried over like the
+          # others. The idle command only keeps the container up: s6 runs frank-control and the
+          # assistants' gateways either way.
+          SHARED_GATEWAY="$(printf '%s\n' "${ENV_VARS[@]}" | sed -n 's/^FRANK_SHARED_GATEWAY=//p')"
+          set -x
+          case "$SHARED_GATEWAY" in
+            1|true|TRUE|True|yes|YES|Yes) COMMAND=(gateway run) ;;
+            *) COMMAND=(sleep infinity) ;;
+          esac
 
           # Every deploy leaves its 3.8 GB image behind. On 2026-10-03 six of them filled the 29 GB
           # disk, the pull failed, run-command could not even save its status, and Azure refused
@@ -140,8 +178,9 @@ jobs:
             -p 127.0.0.1:8910:8910 \
             -v /opt/hermes-data:/opt/data \
             "${ENV_FLAGS[@]}" \
-            "$IMAGE" gateway run
+            "$IMAGE" "${COMMAND[@]}"
           set -x
+          rm -f "$ENV_CHANGES"  # the new container holds the changes now
 
           HEALTHY=
           for _ in $(seq 60); do

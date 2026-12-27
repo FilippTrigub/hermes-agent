@@ -197,10 +197,7 @@ def test_every_profile_has_its_own_port_and_key(stack):
 
 @pytest.mark.contract("PORT-3")
 def test_gateways_listen_on_loopback_only(stack):
-    table = stack.sh("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null")
-    listening = [f.split()[1] for f in table.splitlines() if len(f.split()) > 3 and f.split()[3] == "0A"]
-    public = {int(a.split(":")[1], 16) for a in listening if not a.startswith(("0100007F", "0B00007F"))
-              and a.split(":")[0] != "00000000000000000000000001000000"}
-    assert public == {8910}
+    loopback = ("0100007F", "00000000000000000000000001000000")
+    assert {port for address, port, _owner in stack.listeners() if address not in loopback} == {8910}
 
 
