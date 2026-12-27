@@ -2,7 +2,7 @@
 
 This repository builds the image that runs `frank-control` (`frank_control/app.py`) and the per-campaign profiles it provisions, for the campaign platform `frank-ingest`. It is separate from a personal `~/.hermes` instance; nothing here touches one.
 
-**This repository only builds.** `.github/workflows/deploy-frank.yml` runs on every push to `frank-quincy-integration`, builds that commit and pushes the image with the full commit id as its tag. A tag is written once and never changes: a repeated run finds the image and does nothing. Rolling an image out, going back to an earlier one and everything else about the machines is done from the platform's own repository.
+**This repository only builds.** `.github/workflows/deploy-frank.yml` runs on every push to `frank-quincy-integration`, builds that commit and pushes the image with the full commit id as its tag. A tag is written once and never changes: a repeated run finds the image and does nothing. The run that pushed it records the digest in a notice titled `Image digest`; fetch by that digest to get exactly this image. Rolling an image out, going back to an earlier one and everything else about the machines is done from the platform's own repository.
 
 ## Why a VM, not a Container App
 

@@ -10,6 +10,8 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from fastapi import HTTPException
+
 from frank_control import profile_policy
 
 logger = logging.getLogger("frank_control")
@@ -31,6 +33,15 @@ def read_cap() -> Optional[int]:
 def count_campaigns(profiles_root: Path) -> int:
     """Used slots: campaigns with an admin profile. One directory listing, no file is read."""
     return sum(d.name.endswith("-admin") for d in profile_policy.frank_profile_dirs(profiles_root))
+
+
+def refuse_when_full(slug: str, profiles_root: Path) -> None:
+    """Raise the 503 that tells the caller this host holds its cap. For a campaign with no profile yet."""
+    cap = read_cap()
+    used = count_campaigns(profiles_root)
+    if cap is not None and used >= cap:
+        logger.warning("frank provision refused: campaign=%s reason=capacity cap=%d used=%d", slug, cap, used)
+        raise HTTPException(status_code=503, detail={"reason": "capacity", "cap": cap, "used": used})
 
 
 def mem_available_bytes(meminfo: Path = Path("/proc/meminfo")) -> int:
