@@ -6,13 +6,13 @@ with whoever depends on it; a failing one is a finding, not a test to relax.
 
 **Sources** are lines in the fork as deployed before the v1.0.7 migration (commit `378beecfcb`) and
 in frank-ingest. `app.py` is `frank_control/app.py`, `client` is `lib/hermes-client.ts`, `chat` is
-`lib/hermes-chat.ts`, `deploy` is `.github/workflows/deploy-frank.yml`, `ops` is
-`docs/azure-deployment.md`.
+`lib/hermes-chat.ts`, `deploy` is the way a container is started in production (container command,
+settings, data directory), `ops` is `docs/azure-deployment.md`.
 
 **Tests** are in `tests/frank_contracts/` and drive a real container, started like production, against
 a stub model and a stub MCP server. They use dummy keys and make no model calls.
 
-The old image is production: build it from the branch that deploys, `frank-quincy-integration`
+The old image is production: build it from the branch that is released, `frank-quincy-integration`
 (`40beedc153` or later), so the upgrade contracts start from sessions production itself wrote, with
 its user keys and keyed session ids.
 
@@ -28,7 +28,7 @@ FRANK_IMAGE=frank:new FRANK_OLD_IMAGE=frank:old \
 The suite starts containers with the idle command, like the deploy does by default;
 `Stack(shared_gateway=True)` starts one with `gateway run`, which the old image gets, as in production.
 
-They need only docker and pytest. Without `FRANK_OLD_IMAGE` the UPG, RB and DEP contracts skip.
+They need only docker and pytest. Without `FRANK_OLD_IMAGE` the UPG and RB contracts skip.
 Results for both versions are in `docs/hermes-v1.0.7-migration.md`.
 
 ## Compatible for one version
@@ -78,7 +78,7 @@ or to what `frank-ingest`'s MCP server is sent stays compatible for one version:
 |---|---|---|---|
 | CHAT-1 | Streaming chat is SSE with OpenAI chunks: text in `choices[0].delta.content`, `model` echoed, `usage` filled, then `[DONE]`. | app.py:462; client `streamHermesChat` | `test_stream_shape_matches_what_hermes_client_parses` |
 | CHAT-2 | Without `stream`, the reply is one OpenAI JSON object. | app.py:457 | `test_non_streaming_returns_openai_json` |
-| CHAT-3 | The model called is the profile's, on Azure's Responses API with the `api-version` from the URL, never the `frank-hermes` alias; nothing is stored at the provider. | ops "Model/provider" | `test_model_request_goes_to_the_configured_azure_deployment` |
+| CHAT-3 | The model called is the profile's, on Azure's Responses API with the `api-version` from the URL, never the `frank-hermes` alias; nothing is stored at the provider. | ops "Settings" | `test_model_request_goes_to_the_configured_azure_deployment` |
 | CHAT-4 | The role prompt and the request's system message both reach the model. | `docs/architecture/integrations.md`, spoken summary | `test_role_prompt_and_request_system_message_both_reach_the_model` |
 | CHAT-5 | Text arrives while the model is still generating. | app.py:462 | `test_text_arrives_while_the_model_is_still_generating` |
 | CHAT-6 | When the model endpoint fails, the turn ends within a minute. | user-visible | `test_model_outage_ends_the_turn_promptly` |
@@ -130,11 +130,11 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | FILE-5 | A content search never returns lines from a refused file or from outside the folder: a search for the campaign's MCP key, the model key or another user's chat finds nothing, in every output mode. | decision 2026-12-23 | `test_a_search_for_the_campaign_or_model_key_finds_nothing` |
 | FILE-6 | Listing the folder (`read_file` on a directory) shows only the readable entries above; listings and file-name searches show no refused entry and no symlink that leads out. | decision 2026-12-23 | `test_listing_the_folder_hides_refused_entries` |
 
-## Restarts, data, upgrade, deploy
+## Restarts, data, upgrade
 
 | ID | Behaviour | Source | Test |
 |---|---|---|---|
-| BOOT-1 | After a container restart every assistant answers on its old port, without an operator. | ops "The containers" | `test_container_restart` |
+| BOOT-1 | After a container restart every assistant answers on its old port, without an operator. | ops "What a deploy relies on" | `test_container_restart` |
 | BOOT-2 | The same after the container is recreated on the same data. | deploy | `test_container_recreated_on_the_same_volume` |
 | BOOT-3 | The same after a hard kill, with intact databases. | VM reboot | `test_hard_kill_of_the_whole_container` |
 | BOOT-4 | A crashed gateway restarts without touching the others. | s6 | `test_a_crashed_gateway_comes_back_alone` |
@@ -150,15 +150,7 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 | UPG-4 | Search finds the user's own conversations from before the upgrade, those that carry the user's key. Older, unkeyed ones belong to nobody and are found by nobody (SESS-5). | new | `test_search_finds_conversations_from_before_the_upgrade` |
 | UPG-5 | A second start changes no configuration. | new | `test_a_second_start_changes_no_configuration` |
 | UPG-6 | New campaigns can be added after the upgrade. | new | `test_new_campaigns_can_be_added_after_the_upgrade` |
-| RB-1 | The old image with the pre-upgrade backup works, with all data up to the backup. | new | `test_old_image_with_its_backup_is_fully_restored`, `test_the_backup_the_deploy_made_restores_the_old_version` |
-| DEP-1 | A deploy keeps the operator's `FRANK_*`/`HERMES_*` settings; image-baked variables come from the new image. | deploy:80 | `test_the_real_deploy_script_upgrades_the_vm` |
-| DEP-2 | A deploy prints no secret. The log is public. | deploy:109 | same |
-| DEP-3 | The container is published on 127.0.0.1 only and the previous image is kept. | deploy:97, 111 | same |
-| DEP-4 | If the backup fails, the old version keeps running. | new | `test_a_failed_backup_leaves_the_old_version_running` |
-| DEP-5 | A deploy reports `FRANK_DEPLOY_OK` only once every assistant's gateway answers an authenticated request with its own key, waiting up to 420 s after `/health`; otherwise `FRANK_DEPLOY_FAILED` with the names of those that do not. Only names and counts are printed. | deploy | `test_the_real_deploy_script_upgrades_the_vm`, `test_the_deploy_fails_while_an_assistant_does_not_answer` |
-| DEP-6 | Every deploy leaves an owner-only backup that restores the previous version. The backup directory is 700 and keeps the newest three archives; a failed backup leaves no half-written file, and half-written files left by a cancelled deploy are removed before the next backup. | new | `test_the_backup_the_deploy_made_restores_the_old_version`, `test_the_real_deploy_script_upgrades_the_vm`, `test_a_failed_backup_leaves_the_old_version_running` |
-| DEP-7 | A deploy starts the container with `sleep infinity`, or with `gateway run` when the running container has `FRANK_SHARED_GATEWAY` set to `1`, `true` or `yes`; the setting is carried over. | deploy; ops "`FRANK_SHARED_GATEWAY`" | `test_the_real_deploy_script_upgrades_the_vm`, `test_the_setting_brings_the_shared_gateway_back_and_is_carried_over` |
-| DEP-8 | A deploy applies `/opt/hermes-env-changes` once: `NAME=value` adds or replaces a `FRANK_*`/`HERMES_*` setting, a bare `NAME` removes it. The file is deleted once the new container has started; a malformed line stops the deploy before anything is touched. No value is printed. | deploy; ops "Changing a setting" | unit: `tests/frank_control/test_deploy_settings.py` |
+| RB-1 | The old image with the pre-upgrade backup works, with all data up to the backup. | new | `test_old_image_with_its_backup_is_fully_restored` |
 
 ## Checked by hand
 
@@ -166,6 +158,4 @@ applied. Unit tests for each rule are in `tests/frank_control/test_file_confinem
 |---|---|
 | Azure accepts v1.0.7's requests for `gpt-5.6-luna` | One chat per role on the rehearsal copy with the real key |
 | frank-ingest's real MCP server works with v1.0.7's MCP client | Ask an admin assistant for the field status |
-| TLS through Caddy at `agent.quincy.run` | `curl https://agent.quincy.run/health` after cutover |
-| `az vm run-command` and ACR access in the workflow | First run of the deploy workflow |
 | Answer quality and tone | Compare a few real questions on the rehearsal copy |

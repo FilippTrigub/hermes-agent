@@ -51,3 +51,10 @@ def test_every_action_is_pinned_to_a_commit():
     assert uses
     for action in uses:
         assert re.fullmatch(r"[\w./-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+", action), action
+
+
+def test_a_commit_that_is_built_already_is_neither_pushed_again_nor_named(tmp_path):
+    (tmp_path / "built").touch()
+    done, calls = _build(tmp_path, "{}")
+    assert done.returncode == 0, done.stderr
+    assert "--push" not in calls and "::notice" not in done.stdout
